@@ -643,3 +643,48 @@ def test_e2ee_http_server_and_wxc_roundtrip(tmp_path: Path, monkeypatch: pytest.
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_cloudflare_universal_config_and_argv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(wx_serve, "CF_CONFIG_FILE", tmp_path / "cloudflare.json")
+    monkeypatch.setattr(wx_serve, "CF_TOKEN_FILE", tmp_path / "cloudflared-token")
+    monkeypatch.setattr(wx_serve, "CF_YML_FILE", tmp_path / "cloudflared.yml")
+    err_log = tmp_path / "wx-cloudflared.err.log"
+    monkeypatch.setattr(wx_serve, "TUNNEL_ERR_LOG", err_log)
+    monkeypatch.setattr(wx_serve, "TUNNEL_OUT_LOG", tmp_path / "wx-cloudflared.out.log")
+
+    # 1) Quick mode (zero domain) + log URL extraction
+    res_q = wx_serve.init_cf_config(mode="quick", protocol="http2", port=8765)
+    assert (tmp_path / "cloudflare.json").stat().st_mode & 0o777 == 0o600
+    assert res_q["config"]["mode"] == "quick"
+    argv_q = wx_serve._cloudflared_argv(res_q["config"], "/opt/homebrew/bin/cloudflared")
+    assert "--url" in argv_q and "http://127.0.0.1:8765" in argv_q and "--protocol" in argv_q
+
+    err_log.write_text("INF |  https://demo-one-two-three.trycloudflare.com  |\n", encoding="utf-8")
+    assert wx_serve.resolve_public_url(res_q["config"]) == "https://demo-one-two-three.trycloudflare.com"
+
+    # 2) Token mode (Zero Trust Dashboard token) — stores token 0o600 and builds --token-file argv
+    src_tok = tmp_path / "raw-tok.txt"
+    src_tok.write_text("eyJhIjoiZGVtbyJ9\n", encoding="utf-8")
+    res_t = wx_serve.init_cf_config(
+        mode="token", protocol="http2", port=8765,
+        hostname="https://wx.example.com/", token_file=str(src_tok),
+    )
+    assert res_t["config"]["hostname"] == "wx.example.com"
+    assert (tmp_path / "cloudflared-token").stat().st_mode & 0o777 == 0o600
+    assert wx_serve.resolve_public_url(res_t["config"]) == "https://wx.example.com"
+    argv_t = wx_serve._cloudflared_argv(res_t["config"], "/opt/homebrew/bin/cloudflared")
+    assert "--token-file" in argv_t and str(tmp_path / "cloudflared-token") in argv_t
+
+    # 3) Named mode (local YAML) — generates 0o600 cloudflared.yml with loopback ingress
+    res_n = wx_serve.init_cf_config(
+        mode="named", protocol="http2", port=9000,
+        hostname="wx2.example.com", tunnel_id="11111111-2222-3333-4444-555555555555",
+        credentials_file=str(tmp_path / "cred.json"),
+    )
+    yml = (tmp_path / "cloudflared.yml")
+    assert yml.stat().st_mode & 0o777 == 0o600
+    yml_text = yml.read_text(encoding="utf-8")
+    assert "hostname: wx2.example.com" in yml_text and "http://127.0.0.1:9000" in yml_text
+    argv_n = wx_serve._cloudflared_argv(res_n["config"], "/opt/homebrew/bin/cloudflared")
+    assert "--config" in argv_n and str(yml) in argv_n

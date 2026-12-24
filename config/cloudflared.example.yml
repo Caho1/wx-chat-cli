@@ -1,0 +1,14 @@
+# Named Cloudflare Tunnel template (only needed for mode="named").
+# Copy to ~/.config/wechat-local-vault/cloudflared.yml (chmod 600) and replace placeholders.
+#
+# Tip: for an even simpler setup, use mode="quick" (no domain) or mode="token"
+# (Cloudflare Zero Trust Dashboard tunnel token, no YAML required).
+
+tunnel: <YOUR-TUNNEL-UUID>
+credentials-file: /Users/<YOUR-USER>/.cloudflared/<YOUR-TUNNEL-UUID>.json
+protocol: http2
+
+ingress:
+  - hostname: wx.example.com
+    service: http://127.0.0.1:8765
+  - service: http_status:404

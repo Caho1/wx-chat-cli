@@ -1,0 +1,10 @@
+{
+  "_comment": "Copy to ~/.config/wechat-local-vault/cloudflare.json (chmod 600) or generate via: wx serve --tunnel-init",
+  "mode": "quick",
+  "protocol": "http2",
+  "port": 8765,
+  "hostname": "",
+  "tunnel_name": "wx-chat-cli",
+  "token_file": "~/.config/wechat-local-vault/cloudflared-token",
+  "config_file": "~/.config/wechat-local-vault/cloudflared.yml"
+}

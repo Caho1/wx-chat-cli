@@ -34,11 +34,18 @@ import wx_e2ee
 CONFIG_DIR = Path("~/.config/wechat-local-vault").expanduser()
 TOKEN_FILE = CONFIG_DIR / "serve-token"
 E2EE_KEYS_FILE = CONFIG_DIR / "e2ee-keys.json"
+CF_CONFIG_FILE = CONFIG_DIR / "cloudflare.json"
+CF_TOKEN_FILE = CONFIG_DIR / "cloudflared-token"
+CF_YML_FILE = CONFIG_DIR / "cloudflared.yml"
 AUDIT_FILE = CONFIG_DIR / "serve-audit.log"
 PROFILE_FILE = CONFIG_DIR / "reader.sb"
 SERVICE_LABEL = "com.wxchatcli.serve"
 SERVICE_PLIST = Path("~/Library/LaunchAgents/com.wxchatcli.serve.plist").expanduser()
+TUNNEL_LABEL = "com.wxchatcli.cloudflared"
+TUNNEL_PLIST = Path("~/Library/LaunchAgents/com.wxchatcli.cloudflared.plist").expanduser()
 SERVICE_LOG_DIR = Path("~/Library/Logs").expanduser()
+TUNNEL_OUT_LOG = SERVICE_LOG_DIR / "wx-cloudflared.out.log"
+TUNNEL_ERR_LOG = SERVICE_LOG_DIR / "wx-cloudflared.err.log"
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 MAX_BODY = 2 << 20          # 2 MB 请求体（兼容 base64 加密信封）
 MAX_RESPONSE = 16 << 20     # 16 MB 明文响应上限
@@ -715,6 +722,362 @@ def uninstall_service() -> dict:
             "note": "已卸载；vault、token 与 e2ee 密钥未受影响"}
 
 
+# ── Universal Cloudflare Tunnel configuration & LaunchAgent ─────────────────
+
+def _default_cf_config() -> dict:
+    return {
+        "mode": "quick",
+        "protocol": "http2",
+        "port": 8765,
+        "hostname": "",
+        "tunnel_name": "wx-chat-cli",
+        "token_file": str(CF_TOKEN_FILE),
+        "config_file": str(CF_YML_FILE),
+    }
+
+
+def load_cf_config(path: Path | None = None) -> dict:
+    cfg = _default_cf_config()
+    target = path or CF_CONFIG_FILE
+    if target.exists():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k in ("mode", "protocol", "port", "hostname", "tunnel_name", "token_file", "config_file"):
+                    if k in raw and raw[k] not in (None, ""):
+                        cfg[k] = raw[k]
+        except Exception:
+            pass
+    return cfg
+
+
+def save_cf_config(cfg: dict, path: Path | None = None) -> Path:
+    target = path or CF_CONFIG_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, 0o700)
+    except OSError:
+        pass
+    clean = {k: cfg[k] for k in ("mode", "protocol", "port", "hostname", "tunnel_name", "token_file", "config_file") if k in cfg}
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(target)
+    os.chmod(target, 0o600)
+    return target
+
+
+def latest_quick_tunnel_url(err_log: Path | None = None, offset: int = 0) -> str:
+    """从 cloudflared 日志中提取最新分配的 https://*.trycloudflare.com 地址。"""
+    for log_path in (err_log or TUNNEL_ERR_LOG, TUNNEL_OUT_LOG):
+        if not log_path.exists():
+            continue
+        try:
+            data = log_path.read_bytes()
+            if offset > 0 and log_path == (err_log or TUNNEL_ERR_LOG):
+                data = data[offset:]
+            text = data[-65536:].decode("utf-8", "replace")
+            matches = TRY_CF_RE.findall(text)
+            if matches:
+                return matches[-1]
+        except OSError:
+            continue
+    return ""
+
+
+def resolve_public_url(cfg: dict | None = None) -> str:
+    """解析当前应提供给客户端的公网 HTTPS 地址（自定义域名优先，其次 Quick Tunnel 日志）。"""
+    c = cfg or load_cf_config()
+    host = (c.get("hostname") or "").strip()
+    if host:
+        if host.startswith(("https://", "http://")):
+            return host.rstrip("/")
+        return f"https://{host.rstrip('/')}"
+    if c.get("mode") == "quick":
+        return latest_quick_tunnel_url()
+    return ""
+
+
+def init_cf_config(*, mode: str = "quick", protocol: str = "http2", port: int = 8765,
+                   hostname: str = "", tunnel_name: str = "wx-chat-cli",
+                   token_file: str | None = None, config_file: str | None = None,
+                   tunnel_id: str = "", credentials_file: str = "") -> dict:
+    """生成/更新本机通用 Cloudflare Tunnel 配置（~/.config/wechat-local-vault/cloudflare.json）。"""
+    if mode not in ("quick", "token", "named"):
+        raise ValueError(f"不支持的隧道模式：{mode}（可选 quick / token / named）")
+    if protocol not in ("http2", "quic", "auto"):
+        raise ValueError(f"不支持的协议：{protocol}（可选 http2 / quic / auto）")
+
+    cfg = load_cf_config()
+    cfg["mode"] = mode
+    cfg["protocol"] = protocol
+    cfg["port"] = int(port)
+    cfg["tunnel_name"] = tunnel_name or cfg.get("tunnel_name") or "wx-chat-cli"
+    if hostname is not None:
+        clean_host = hostname.strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+        if clean_host or mode == "quick":
+            cfg["hostname"] = "" if mode == "quick" and not clean_host else clean_host
+
+    notes: list[str] = []
+    if mode == "token":
+        dst_tok = Path(cfg.get("token_file") or CF_TOKEN_FILE).expanduser()
+        raw_tok = ""
+        if token_file:
+            src = Path(token_file).expanduser()
+            if not src.exists():
+                raise FileNotFoundError(f"找不到 tunnel token 文件：{src}")
+            raw_tok = src.read_text(encoding="utf-8").strip()
+        elif os.environ.get("WX_CF_TUNNEL_TOKEN"):
+            raw_tok = os.environ["WX_CF_TUNNEL_TOKEN"].strip()
+        if raw_tok:
+            dst_tok.parent.mkdir(parents=True, exist_ok=True)
+            dst_tok.write_text(raw_tok + "\n", encoding="utf-8")
+            os.chmod(dst_tok, 0o600)
+            cfg["token_file"] = str(dst_tok)
+            notes.append(f"已写入 Cloudflare Tunnel token（600）：{dst_tok}")
+        elif not dst_tok.exists():
+            raise ValueError(
+                "mode=token 需要 Cloudflare Zero Trust Tunnel Token："
+                "请传入 --tunnel-token-file <路径> 或设置环境变量 WX_CF_TUNNEL_TOKEN"
+            )
+    elif mode == "named":
+        yml_path = Path(config_file or cfg.get("config_file") or CF_YML_FILE).expanduser()
+        cfg["config_file"] = str(yml_path)
+        if tunnel_id and cfg.get("hostname"):
+            cred = Path(credentials_file or f"~/.cloudflared/{tunnel_id}.json").expanduser()
+            yml_text = "\n".join([
+                f"tunnel: {tunnel_id}",
+                f"credentials-file: {cred}",
+                f"protocol: {protocol if protocol != 'auto' else 'http2'}",
+                "",
+                "ingress:",
+                f"  - hostname: {cfg['hostname']}",
+                f"    service: http://127.0.0.1:{int(port)}",
+                "  - service: http_status:404",
+                "",
+            ])
+            yml_path.parent.mkdir(parents=True, exist_ok=True)
+            yml_path.write_text(yml_text, encoding="utf-8")
+            os.chmod(yml_path, 0o600)
+            notes.append(f"已生成 Named Tunnel 配置（600）：{yml_path}")
+        elif not yml_path.exists():
+            notes.append(
+                f"尚未找到 {yml_path}：请先运行 cloudflared tunnel login & create，"
+                f"或带 --tunnel-id <UUID> --hostname <域名> 重新执行 --tunnel-init"
+            )
+    else:
+        notes.append("Quick Tunnel 无需域名和 Cloudflare 账号，每次重启会分配新的 *.trycloudflare.com 地址")
+
+    saved = save_cf_config(cfg)
+    return {
+        "config_file": str(saved),
+        "config": cfg,
+        "notes": notes,
+        "next": "wx serve --install-tunnel",
+    }
+
+
+def _cloudflared_argv(cfg: dict, cf_bin: str) -> list[str]:
+    mode = cfg.get("mode") or "quick"
+    port = int(cfg.get("port") or 8765)
+    proto = cfg.get("protocol") or "http2"
+    if mode == "quick":
+        argv = [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"]
+        if proto != "auto":
+            argv += ["--protocol", proto]
+        return argv
+    if mode == "token":
+        tok_path = Path(cfg.get("token_file") or CF_TOKEN_FILE).expanduser()
+        if not tok_path.exists():
+            raise FileNotFoundError(f"找不到 Cloudflare Tunnel token 文件：{tok_path}")
+        return [cf_bin, "tunnel", "--no-autoupdate", "run", "--token-file", str(tok_path)]
+    if mode == "named":
+        yml_path = Path(cfg.get("config_file") or CF_YML_FILE).expanduser()
+        if not yml_path.exists():
+            raise FileNotFoundError(f"找不到 Named Tunnel 配置文件：{yml_path}")
+        return [cf_bin, "tunnel", "--config", str(yml_path), "--no-autoupdate", "run"]
+    raise ValueError(f"未知隧道模式：{mode}")
+
+
+def tunnel_service_state() -> dict:
+    """查询 cloudflared 常驻服务、wx serve 状态、通用配置与当前公网地址。"""
+    loaded = False
+    detail = ""
+    try:
+        out = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{TUNNEL_LABEL}"],
+                             capture_output=True, text=True, timeout=10)
+        loaded = out.returncode == 0
+        if loaded:
+            for line in (out.stdout or "").splitlines():
+                if "state = " in line or "pid = " in line:
+                    detail += line.strip() + " "
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc)
+
+    cfg = load_cf_config()
+    public_url = resolve_public_url(cfg) if (loaded or cfg.get("hostname")) else ""
+    ks = get_keystore()
+    return {
+        "serve": service_state(),
+        "tunnel": {
+            "label": TUNNEL_LABEL,
+            "plist": str(TUNNEL_PLIST),
+            "installed": TUNNEL_PLIST.exists(),
+            "loaded": loaded,
+            "detail": detail.strip(),
+            "logs": {"out": str(TUNNEL_OUT_LOG), "err": str(TUNNEL_ERR_LOG)},
+        },
+        "config_file": str(CF_CONFIG_FILE),
+        "config_exists": CF_CONFIG_FILE.exists(),
+        "config": cfg,
+        "public_url": public_url or None,
+        "e2ee_active_keys": ks.active_count(),
+        "client_env_hint": (
+            f"export WX_REMOTE={public_url}\nexport WX_KEY=<wx serve --keygen <device> 生成>"
+            if public_url else None
+        ),
+    }
+
+
+def install_tunnel_service(*, mode: str | None = None, protocol: str | None = None,
+                           port: int | None = None, allow_write: bool = False,
+                           max_limit: int = 2000, max_workers: int = 4,
+                           timeout: int = 300, no_sandbox: bool = False) -> dict:
+    """一键安装常驻回环 E2EE 服务（com.wxchatcli.serve）+ Cloudflare Tunnel（com.wxchatcli.cloudflared）。"""
+    cf_bin = shutil.which("cloudflared")
+    if not cf_bin:
+        raise FileNotFoundError("找不到 cloudflared，请先安装：brew install cloudflared")
+
+    cfg = load_cf_config()
+    if mode:
+        cfg["mode"] = mode
+    if protocol:
+        cfg["protocol"] = protocol
+    if port:
+        cfg["port"] = int(port)
+    save_cf_config(cfg)
+
+    cf_argv = _cloudflared_argv(cfg, cf_bin)
+    target_port = int(cfg.get("port") or 8765)
+
+    # 1. 确保 wx serve 仅监听 127.0.0.1 且强制 E2EE
+    serve_res = install_service(
+        target_port, allow_write, max_limit, max_workers,
+        timeout, "127.0.0.1", no_sandbox, require_e2ee=True,
+    )
+
+    # 2. 确保至少有一个活跃 E2EE 设备密钥
+    ks = get_keystore()
+    created_key = ""
+    if ks.active_count() == 0:
+        created_key, _meta = ks.create_key("default")
+
+    # 3. 写 cloudflared LaunchAgent
+    env = {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(Path("~").expanduser()),
+    }
+    proto = cfg.get("protocol") or "http2"
+    if proto != "auto":
+        env["TUNNEL_TRANSPORT_PROTOCOL"] = proto
+
+    env_xml = "\n".join(
+        "    <key>%s</key>\n    <string>%s</string>" % (k, v) for k, v in env.items()
+    )
+    args_xml = "\n".join("    <string>%s</string>" % a for a in cf_argv)
+    plist = "\n".join([
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+        '<plist version="1.0">',
+        '<dict>',
+        '  <key>Label</key>',
+        '  <string>%s</string>' % TUNNEL_LABEL,
+        '  <key>ProgramArguments</key>',
+        '  <array>',
+        args_xml,
+        '  </array>',
+        '  <key>EnvironmentVariables</key>',
+        '  <dict>',
+        env_xml,
+        '  </dict>',
+        '  <key>RunAtLoad</key>',
+        '  <true/>',
+        '  <key>KeepAlive</key>',
+        '  <true/>',
+        '  <key>ThrottleInterval</key>',
+        '  <integer>10</integer>',
+        '  <key>ProcessType</key>',
+        '  <string>Background</string>',
+        '  <key>StandardOutPath</key>',
+        '  <string>%s</string>' % TUNNEL_OUT_LOG,
+        '  <key>StandardErrorPath</key>',
+        '  <string>%s</string>' % TUNNEL_ERR_LOG,
+        '</dict>',
+        '</plist>',
+        '',
+    ])
+    TUNNEL_PLIST.parent.mkdir(parents=True, exist_ok=True)
+    SERVICE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    TUNNEL_PLIST.write_text(plist, encoding="utf-8")
+    os.chmod(TUNNEL_PLIST, 0o600)
+
+    log_offset = TUNNEL_ERR_LOG.stat().st_size if TUNNEL_ERR_LOG.exists() else 0
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{TUNNEL_LABEL}"],
+                   capture_output=True, text=True)
+    proc = subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(TUNNEL_PLIST)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        proc = subprocess.run(["launchctl", "load", "-w", str(TUNNEL_PLIST)],
+                              capture_output=True, text=True)
+
+    public_url = resolve_public_url(cfg) if cfg.get("hostname") else ""
+    if cfg.get("mode") == "quick" and proc.returncode == 0:
+        deadline = time.time() + 20.0
+        while time.time() < deadline:
+            found = latest_quick_tunnel_url(TUNNEL_ERR_LOG, offset=log_offset)
+            if found:
+                public_url = found
+                break
+            time.sleep(0.5)
+
+    res: dict = {
+        "serve": serve_res,
+        "tunnel": {
+            "installed": TUNNEL_PLIST.exists(),
+            "loaded": proc.returncode == 0,
+            "plist": str(TUNNEL_PLIST),
+            "program": cf_argv,
+            "logs": {"out": str(TUNNEL_OUT_LOG), "err": str(TUNNEL_ERR_LOG)},
+            "error": (proc.stderr or "").strip()[:300],
+        },
+        "config_file": str(CF_CONFIG_FILE),
+        "config": cfg,
+        "public_url": public_url or None,
+        "e2ee_active_keys": ks.active_count(),
+    }
+    if created_key:
+        res["generated_default_key"] = created_key
+        if public_url:
+            res["client_env"] = f"export WX_REMOTE={public_url}\nexport WX_KEY={created_key}"
+    elif public_url:
+        res["client_env"] = f"export WX_REMOTE={public_url}\nexport WX_KEY=<wx serve --keygen <device> 生成>"
+    return res
+
+
+def uninstall_tunnel_service() -> dict:
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{TUNNEL_LABEL}"],
+                   capture_output=True, text=True)
+    subprocess.run(["launchctl", "unload", "-w", str(TUNNEL_PLIST)],
+                   capture_output=True, text=True)
+    removed = False
+    if TUNNEL_PLIST.exists():
+        TUNNEL_PLIST.unlink()
+        removed = True
+    return {"removed": removed, "plist": str(TUNNEL_PLIST),
+            "note": "已卸载 cloudflared 常驻服务；cloudflare.json、e2ee 密钥与 wx serve 未受影响"}
+
+
 def run_server(host: str | None, port: int, allow_write: bool, max_limit: int,
                token: str, max_workers: int = 4, timeout: int = 300,
                sandbox: bool = True, require_e2ee: bool = False,
@@ -767,6 +1130,35 @@ def run_server(host: str | None, port: int, allow_write: bool, max_limit: int,
                                     "国内网络建议保持默认 --tunnel-protocol http2"]},
             }, ensure_ascii=False, indent=2), file=sys.stderr)
             return 6
+    elif tunnel in ("token", "named"):
+        cf_bin = shutil.which("cloudflared")
+        if not cf_bin:
+            httpd.server_close()
+            print(json.dumps({
+                "ok": False, "command": "serve",
+                "error": {"code": "TUNNEL_FAILED", "message": "找不到 cloudflared，请先安装：brew install cloudflared"},
+            }, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 6
+        cfg = load_cf_config()
+        cfg["mode"] = tunnel
+        cfg["port"] = port
+        if tunnel_protocol:
+            cfg["protocol"] = tunnel_protocol
+        try:
+            cf_argv = _cloudflared_argv(cfg, cf_bin)
+        except Exception as exc:
+            httpd.server_close()
+            print(json.dumps({
+                "ok": False, "command": "serve",
+                "error": {"code": "TUNNEL_FAILED", "message": str(exc),
+                          "hints": [f"先跑 wx serve --tunnel-init --tunnel {tunnel} 生成配置"]},
+            }, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 2
+        cf_env = dict(os.environ)
+        if cfg.get("protocol") and cfg["protocol"] != "auto":
+            cf_env["TUNNEL_TRANSPORT_PROTOCOL"] = cfg["protocol"]
+        tunnel_proc = subprocess.Popen(cf_argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=cf_env)
+        public_url = resolve_public_url(cfg)
 
     base_url = public_url or f"http://{target}:{port}"
     info: dict = {

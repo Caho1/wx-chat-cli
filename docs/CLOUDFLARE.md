@@ -24,105 +24,124 @@ Host Mac: cloudflared ──▶ 127.0.0.1:8765 (wx serve --require-e2ee, sandbox
 | **L1 Application E2EE (mandatory)** | `e2ee-v1` over `POST /v1/sealed`: per-device 256-bit PSK (`WX_KEY`), per-request 16B salt + HKDF-SHA256 direction-separated keys (`req`/`resp`), RFC 8439 ChaCha20-Poly1305 AEAD, AAD binding `kid`/`req_id`/`ts`, ±60s skew + replay cache | **Cloudflare Edge, ISPs, and proxies see zero plaintext** — neither commands/keywords nor WeChat messages or error candidates |
 | **L2 Kernel Decryption Isolation** | macOS `sandbox-exec` (`reader.sb`) + `WX_READER=1` + read-only allowlist | Even if a client's `WX_KEY` leaks, the server process physically cannot read `wechat-keys.json` or the encrypted WeChat container |
 
-When `--require-e2ee` is enabled:
+When `--require-e2ee` is enabled (automatic for all `--tunnel` and `--install-tunnel` modes):
 - Plaintext `POST /v1/exec` and `GET /v1/describe` return HTTP `403 E2EE_REQUIRED`.
 - `GET /v1/health` returns only `{"protocol": "e2ee-v1", "e2ee_required": true}` — no vault path,
   timestamps, or command list are leaked.
 
 ---
 
-## Quick trial (30 seconds, no domain or Cloudflare account needed)
+## Universal configuration (`~/.config/wechat-local-vault/cloudflare.json`)
+
+The repo ships portable templates under [`config/`](../config/) (never commit real tokens or keys):
+
+| Template | Purpose |
+| --- | --- |
+| [`config/cloudflare.example.json`](../config/cloudflare.example.json) | Host tunnel mode (`quick` / `token` / `named`), protocol (`http2`), local port, optional custom hostname |
+| [`config/cloudflared.example.yml`](../config/cloudflared.example.yml) | Named Tunnel YAML template (only needed for `mode: "named"`) |
+| [`config/wxc.example.env`](../config/wxc.example.env) | Client environment template (`WX_REMOTE`, `WX_KEY`, optional Cloudflare Access headers) |
+
+All three Cloudflare modes share the exact same lifecycle commands:
+
+```bash
+wx serve --tunnel-init ...      # write ~/.config/wechat-local-vault/cloudflare.json (600)
+wx serve --install-tunnel       # install BOTH com.wxchatcli.serve (127.0.0.1 + E2EE) & com.wxchatcli.cloudflared
+wx serve --tunnel-status        # check both services + print active public_url
+wx serve --keygen <device>      # issue per-device WX_KEY (auto-fills WX_REMOTE from active tunnel)
+wx serve --revoke-key <device>  # revoke immediately (hot-reloaded, no restart needed)
+wx serve --uninstall-tunnel     # remove com.wxchatcli.cloudflared LaunchAgent
+```
+
+---
+
+## Mode 1: Quick Tunnel (no domain, no Cloudflare account — 30 seconds)
+
+Best for trying it immediately or using a temporary `*.trycloudflare.com` URL.
 
 ```bash
 # 1. Install cloudflared on host Mac
 brew install cloudflared
 
-# 2. Start sandboxed loopback server + E2EE + temporary TryCloudflare tunnel
+# 2a. Foreground (Ctrl-C stops both server and tunnel):
 wx serve --tunnel quick
-# Prints public https://*.trycloudflare.com URL and (if first run) a generated WX_KEY
 
-# 3. On ANY other machine (only needs python3 + single-file wxc.py)
-export WX_REMOTE=https://<printed-subdomain>.trycloudflare.com
-export WX_KEY=wxk1.<kid>.<secret>
-wxc doctor
-wxc security
-wxc search keyword --since 2026-12-01
+# 2b. Or run persistently in the background via LaunchAgents:
+wx serve --tunnel-init --tunnel quick
+wx serve --install-tunnel
+wx serve --tunnel-status            # prints live https://*.trycloudflare.com URL
 ```
 
-`--tunnel quick` always binds `127.0.0.1` and enforces `--require-e2ee` automatically.
-
----
-
-## Production setup: Named Tunnel (permanent URL + launchd)
-
-Prerequisites: a domain managed on Cloudflare (Free plan is sufficient) and `brew install cloudflared`.
-
-### Step 1 — Issue per-device E2EE keys on the host
+Issue a device key and copy the printed `client_env` to any remote machine:
 
 ```bash
 wx serve --keygen laptop
-wx serve --keygen cloud-agent
-wx serve --list-keys          # metadata only; never prints secrets
+# Copy output to the client:
+#   export WX_REMOTE=https://<subdomain>.trycloudflare.com
+#   export WX_KEY=wxk1.laptop.<secret>
 ```
 
-Revoking a lost or compromised device takes effect immediately (hot-reloaded without restart):
+> Note: Quick Tunnel assigns a new `*.trycloudflare.com` subdomain whenever `cloudflared` restarts.
+> Run `wx serve --tunnel-status` on the host to read the current URL.
+
+---
+
+## Mode 2: Dashboard Tunnel Token (permanent domain, easiest self-hosting)
+
+Bring your own domain managed on Cloudflare (Free plan):
+
+1. Open Cloudflare Zero Trust Dashboard → **Networks → Tunnels → Create a tunnel → Cloudflared**.
+2. Copy the Tunnel Token into a local file (e.g. `/tmp/cf-token.txt`).
+3. In the dashboard **Public Hostname** tab, route `wx.yourdomain.com` → `http://127.0.0.1:8765`.
+4. On your host Mac, run two commands:
 
 ```bash
-wx serve --revoke-key laptop
+wx serve --tunnel-init --tunnel token \
+  --hostname wx.yourdomain.com \
+  --tunnel-token-file /tmp/cf-token.txt
+rm /tmp/cf-token.txt   # already copied to ~/.config/wechat-local-vault/cloudflared-token (600)
+
+wx serve --install-tunnel
+wx serve --keygen laptop
 ```
 
-### Step 2 — Run `wx serve` persistently on loopback with mandatory E2EE
+`wx serve --install-tunnel` installs:
+- `com.wxchatcli.serve` bound to `127.0.0.1:8765` with `--require-e2ee` and macOS `sandbox-exec`;
+- `com.wxchatcli.cloudflared` running `cloudflared tunnel run --token-file ~/.config/wechat-local-vault/cloudflared-token` over `http2`.
+
+---
+
+## Mode 3: CLI Named Tunnel (`cloudflared.yml`)
+
+If you prefer managing tunnels purely from the CLI without the Zero Trust Dashboard:
 
 ```bash
-wx serve --install-service --host 127.0.0.1 --port 8765 --require-e2ee
-wx serve --service-status
-```
-
-### Step 3 — Create and run the Cloudflare Named Tunnel
-
-```bash
-# One-time browser login to pick your Cloudflare zone
 cloudflared tunnel login
-
-# Create a named tunnel and route a subdomain (e.g. wx.example.com)
 cloudflared tunnel create wx-chat-cli
-cloudflared tunnel route dns wx-chat-cli wx.example.com
+cloudflared tunnel route dns wx-chat-cli wx.yourdomain.com
+
+# Generate ~/.config/wechat-local-vault/cloudflared.yml (600) + cloudflare.json (600)
+wx serve --tunnel-init --tunnel named \
+  --hostname wx.yourdomain.com \
+  --tunnel-id <TUNNEL-UUID>
+
+wx serve --install-tunnel
+wx serve --keygen laptop
 ```
 
-Write `~/.cloudflared/config.yml`:
+---
 
-```yaml
-tunnel: <TUNNEL-UUID>
-credentials-file: /Users/<you>/.cloudflared/<TUNNEL-UUID>.json
-protocol: http2   # more reliable than QUIC on networks with proxies / UDP throttling
+## Optional Edge Gate: Cloudflare Access Service Token
 
-ingress:
-  - hostname: wx.example.com
-    service: http://127.0.0.1:8765
-  - service: http_status:404
-```
+For a permanent domain (`Mode 2` or `Mode 3`), add a Cloudflare Access Service Token so unauthorized
+internet traffic is dropped at Cloudflare Edge before ever reaching your Mac:
 
-Start `cloudflared` (and optionally install it as a persistent LaunchAgent):
+1. Cloudflare Zero Trust Dashboard → **Access → Service Auth → Service Tokens** → create a token.
+2. Add a Self-Hosted Application for `wx.yourdomain.com` with a **Service Auth** policy allowing that token.
+3. On client devices (see [`config/wxc.example.env`](../config/wxc.example.env)):
 
 ```bash
-# Foreground test
-cloudflared tunnel run wx-chat-cli
-
-# Or install as a persistent macOS service
-cloudflared service install
-```
-
-### Step 4 — Optional edge gate (Cloudflare Access Service Token)
-
-In Cloudflare Zero Trust Dashboard → **Access → Service Auth → Service Tokens**:
-1. Create a Service Token (`Client ID` + `Client Secret`).
-2. Create a Self-Hosted Application for `wx.example.com` with a **Service Auth** policy allowing
-   that token.
-3. On client devices, export the token alongside `WX_KEY`:
-
-```bash
-export WX_REMOTE=https://wx.example.com
-export WX_KEY=wxk1.<kid>.<secret>
+export WX_REMOTE=https://wx.yourdomain.com
+export WX_KEY=wxk1.laptop.<secret>
 export WX_CF_CLIENT_ID=<client-id>
 export WX_CF_CLIENT_SECRET=<client-secret>
 
@@ -131,8 +150,7 @@ wxc security
 ```
 
 `wxc.py` automatically attaches `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers when
-either `WX_CF_CLIENT_ID`/`WX_CF_CLIENT_SECRET` or `CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET`
-are set.
+`WX_CF_CLIENT_ID`/`WX_CF_CLIENT_SECRET` (or `CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET`) are set.
 
 ---
 

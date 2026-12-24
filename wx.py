@@ -1666,6 +1666,49 @@ def cmd_key(args) -> tuple[dict, dict]:
 def cmd_serve(args) -> tuple[dict, dict]:
     import wx_serve
 
+    if args.tunnel_init:
+        try:
+            res = wx_serve.init_cf_config(
+                mode=args.tunnel or "quick",
+                protocol=args.tunnel_protocol,
+                port=args.port,
+                hostname=args.hostname or "",
+                tunnel_name=args.tunnel_name or "wx-chat-cli",
+                token_file=args.tunnel_token_file,
+                config_file=args.tunnel_config,
+                tunnel_id=args.tunnel_id or "",
+                credentials_file=args.credentials_file or "",
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            raise WxError("BAD_ARGUMENT", str(exc)) from None
+        return res, {}
+
+    if args.tunnel_status:
+        return wx_serve.tunnel_service_state(), {}
+
+    if args.uninstall_tunnel:
+        return {"tunnel": wx_serve.uninstall_tunnel_service()}, {}
+
+    if args.install_tunnel:
+        try:
+            res = wx_serve.install_tunnel_service(
+                mode=args.tunnel,
+                protocol=args.tunnel_protocol if args.tunnel_protocol_set else None,
+                port=args.port if args.port_set else None,
+                allow_write=args.allow_write,
+                max_limit=args.max_limit,
+                max_workers=args.max_workers,
+                timeout=args.timeout,
+                no_sandbox=args.no_sandbox,
+            )
+        except FileNotFoundError as exc:
+            raise WxError("DEPENDENCY_MISSING", str(exc),
+                          ["安装 cloudflared：brew install cloudflared",
+                           "或先跑 wx serve --tunnel-init 生成配置"]) from None
+        except ValueError as exc:
+            raise WxError("BAD_ARGUMENT", str(exc)) from None
+        return res, {}
+
     if args.keygen:
         ks = wx_serve.get_keystore()
         try:
@@ -1676,11 +1719,13 @@ def cmd_serve(args) -> tuple[dict, dict]:
             raise WxError("BAD_ARGUMENT", str(exc),
                           [f"如需覆盖轮换请加 --rotate：wx serve --keygen {args.keygen} --rotate",
                            f"或先吊销：wx serve --revoke-key {args.keygen}"]) from None
+        remote_url = wx_serve.resolve_public_url() or "https://<your-wx-domain>"
         return {
             "key": key_str,
             "meta": meta,
             "keys_file": str(wx_serve.E2EE_KEYS_FILE),
-            "client_env": f"export WX_REMOTE=https://<your-wx-domain>\nexport WX_KEY={key_str}",
+            "remote": remote_url,
+            "client_env": f"export WX_REMOTE={remote_url}\nexport WX_KEY={key_str}",
             "note": "密钥只在此次创建时显示一次，请安全保存到目标设备；运行中的服务会自动热加载",
         }, {}
 
@@ -1793,6 +1838,8 @@ def cmd_security(args) -> tuple[dict, dict]:
 
     for path, label in ((Path("~/.config/wechat-local-vault/serve-token").expanduser(), "token 文件 600"),
                         (Path("~/.config/wechat-local-vault/e2ee-keys.json").expanduser(), "E2EE 密钥文件 600"),
+                        (Path("~/.config/wechat-local-vault/cloudflare.json").expanduser(), "Cloudflare 配置 600"),
+                        (Path("~/.config/wechat-local-vault/cloudflared-token").expanduser(), "Cloudflare 隧道 token 600"),
                         (Path("~/.config/wechat-local-vault/serve-audit.log").expanduser(), "审计日志 600")):
         if not path.exists():
             checks.append({"check": label, "ok": True, "detail": "尚未创建", "why": "-"})
@@ -1910,11 +1957,15 @@ COMMANDS = [
     {"name": "scan", "summary": "跨会话扫某类消息 + 同期总量对照；或扫表名/列名",
      "args": ["--type", "--local-type", "--chat", "--by year|month|day", "--find-tables"],
      "returns": "periods[{period,matched,messages}], totals, top_chats"},
-    {"name": "serve", "summary": "通过 Cloudflare Tunnel 或 Tailscale 暴露接口给其他设备（支持端到端加密与沙箱隔离）",
+    {"name": "serve", "summary": "通过 Cloudflare Tunnel 或 Tailscale 暴露接口给其他设备（支持端到端加密、通用配置与常驻）",
      "args": ["--host", "--port", "--require-e2ee", "--keygen", "--rotate", "--list-keys", "--revoke-key",
-              "--tunnel quick", "--tunnel-protocol http2|quic|auto", "--allow-write", "--max-limit",
-              "--token-show", "--install-service", "--uninstall-service", "--service-status"],
-     "returns": "listen, public_url, e2ee_required, endpoints | key, meta | service{installed,loaded,plist}"},
+              "--tunnel quick|token|named", "--tunnel-protocol http2|quic|auto",
+              "--tunnel-init", "--hostname", "--tunnel-name", "--tunnel-id", "--credentials-file",
+              "--tunnel-token-file", "--tunnel-config",
+              "--install-tunnel", "--uninstall-tunnel", "--tunnel-status",
+              "--allow-write", "--max-limit", "--token-show",
+              "--install-service", "--uninstall-service", "--service-status"],
+     "returns": "listen, public_url, e2ee_required, endpoints | key, meta | service & tunnel status"},
     {"name": "security", "summary": "审计解密隔离是否成立（沙箱逐项验证）",
      "args": ["--profile"], "returns": "checks[{check,ok,detail}], passed, total, verdict"},
     {"name": "describe", "summary": "机器可读的能力清单（Agent 自发现入口）",
@@ -2099,9 +2150,20 @@ def build_parser() -> Parser:
     sp.add_argument("--since")
     sp.add_argument("--until")
 
+    class _TrackPort(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            setattr(namespace, self.dest, values)
+            setattr(namespace, "port_set", True)
+
+    class _TrackProto(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            setattr(namespace, self.dest, values)
+            setattr(namespace, "tunnel_protocol_set", True)
+
     sp = add("serve", cmd_serve)
+    sp.set_defaults(port_set=False, tunnel_protocol_set=False)
     sp.add_argument("--host", help="绑定地址；默认自动用 Tailscale IPv4，取不到则 127.0.0.1")
-    sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--port", type=int, default=8765, action=_TrackPort)
     sp.add_argument("--allow-write", action="store_true", help="允许 export 落盘 / digest / voice")
     sp.add_argument("--max-limit", type=int, default=2000, help="--limit 类参数的服务端上限")
     sp.add_argument("--require-e2ee", action="store_true",
@@ -2110,9 +2172,22 @@ def build_parser() -> Parser:
     sp.add_argument("--rotate", action="store_true", help="配合 --keygen 覆盖已有设备密钥")
     sp.add_argument("--list-keys", action="store_true", help="列出已签发的 E2EE 设备密钥（不打印明文）")
     sp.add_argument("--revoke-key", metavar="KID", help="立即吊销指定设备的 E2EE 密钥（热加载生效）")
-    sp.add_argument("--tunnel", choices=["quick"], help="启动 cloudflared 临时隧道（强制 127.0.0.1 + E2EE）")
+    sp.add_argument("--tunnel", choices=["quick", "token", "named"],
+                    help="Cloudflare 隧道模式：quick（免域名临时地址）/ token（Zero Trust 控制台 token）/ named（本地 YAML）")
     sp.add_argument("--tunnel-protocol", choices=["http2", "quic", "auto"], default="http2",
-                    help="cloudflared 传输协议，默认 http2（对国内网络更稳）")
+                    action=_TrackProto, help="cloudflared 传输协议，默认 http2（对国内网络更稳）")
+    sp.add_argument("--tunnel-init", action="store_true",
+                    help="初始化/更新本机通用 Cloudflare 配置（~/.config/wechat-local-vault/cloudflare.json）")
+    sp.add_argument("--hostname", help="配合 --tunnel-init 指定自定义域名（如 wx.example.com）")
+    sp.add_argument("--tunnel-name", default="wx-chat-cli", help="配合 --tunnel-init 指定隧道名")
+    sp.add_argument("--tunnel-id", help="配合 --tunnel-init --tunnel named 生成 cloudflared.yml")
+    sp.add_argument("--credentials-file", help="配合 --tunnel-init --tunnel named 指定凭证 JSON 路径")
+    sp.add_argument("--tunnel-token-file", help="配合 --tunnel-init --tunnel token 从文件导入控制台 token")
+    sp.add_argument("--tunnel-config", help="配合 --tunnel-init --tunnel named 指定自定义 cloudflared.yml 路径")
+    sp.add_argument("--install-tunnel", action="store_true",
+                    help="一键安装常驻回环 E2EE 服务 + cloudflared 常驻隧道（按 cloudflare.json）")
+    sp.add_argument("--uninstall-tunnel", action="store_true", help="移除 cloudflared 常驻隧道")
+    sp.add_argument("--tunnel-status", action="store_true", help="查看常驻服务、隧道配置与当前公网地址")
     sp.add_argument("--token-show", action="store_true", help="打印当前明文 Bearer token 后退出")
     sp.add_argument("--max-workers", type=int, default=4, help="并发上限（子进程数）")
     sp.add_argument("--no-sandbox", action="store_true",

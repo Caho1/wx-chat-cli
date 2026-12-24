@@ -174,15 +174,19 @@ Agent on **any** device, server, container, or cloud sandbox — no VPN, no VPS,
 just single-file `wxc.py`:
 
 ```bash
-# host (30-second quick trial via Cloudflare Tunnel + mandatory E2EE)
+# host — Mode 1: Quick Tunnel (no domain, no Cloudflare account)
 brew install cloudflared
-wx serve --tunnel quick                 # binds 127.0.0.1, enforces E2EE, prints HTTPS URL + WX_KEY
+wx serve --tunnel quick                 # foreground: binds 127.0.0.1, enforces E2EE, prints HTTPS URL + WX_KEY
+# or persistent background services via LaunchAgents:
+wx serve --tunnel-init --tunnel quick && wx serve --install-tunnel
+wx serve --tunnel-status                # prints live https://*.trycloudflare.com URL
 
-# host (production: permanent Named Tunnel + launchd + per-device keys)
-wx serve --keygen laptop                # prints wxk1.laptop.<secret>
-wx serve --install-service --host 127.0.0.1 --require-e2ee
+# host — Mode 2: Permanent domain (Cloudflare Zero Trust Dashboard token)
+wx serve --tunnel-init --tunnel token --hostname wx.example.com --tunnel-token-file /path/to/token
+wx serve --install-tunnel
+wx serve --keygen laptop                # prints ready-to-copy WX_REMOTE + WX_KEY
 
-# any other device (only needs python3 + wxc.py)
+# any other device (only needs python3 + wxc.py; template in config/wxc.example.env)
 export WX_REMOTE=https://wx.example.com
 export WX_KEY=wxk1.laptop.<secret>
 # optional Cloudflare Access edge gate:

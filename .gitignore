@@ -7,6 +7,8 @@ keys*.json
 e2ee-keys*.json
 serve-token
 cloudflared-token
+cloudflare.json
+cloudflared.yml
 serve-audit.log
 reader.sb
 manifest.jsonl
