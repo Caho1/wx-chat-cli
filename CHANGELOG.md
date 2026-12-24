@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.1.0
+
+Search engine, context navigation, data integrity checks, and local ASR tooling.
+
+- **Local SQLite FTS5 (`trigram`) search index** (`search_index.py`, `wx index [--build|--rebuild]`):
+  - Incremental shard-watermark sync (0 ms skip for unchanged cold shards); auto-synced by `wx refresh`
+  - Read-only `fts5+delta` mode under `wx serve` sandbox (merges hot-shard deltas in memory without writing)
+  - Fast direct-scan fallback (`--no-index`) with strict `partial: true` and `truncated_reasons` reporting
+- **New `wx context` command**: fetch surrounding messages across shards via `--around-id` (with `--db` disambiguation) or `--around-time`
+- **Richer querying and token-efficient output**:
+  - `wx search`: `--and`, `--any`, `--not`, `--regex`, `--sender`, `--group-by chat`, `--context N`, `--no-index`, `--brief`, `--fields`
+  - `wx history`: `--from-start`, `--order asc|desc`, `--sender`, `--brief`, `--fields`
+  - `wx find`: optional query, `--groups-only` / `--contacts-only`, `--sort name|messages|recent` (exact cross-shard counts)
+  - `wx export`: `--type` filter and `unresolved_placeholders` check
+- **Enhanced AppMsg & system message parsing**:
+  - Decodes HTML entities, extracts `<url>`, `<refermsg>`, `<finderFeed>`, stickers, pats, files, and merged chat records
+  - Granular `--type` filters: `url`, `file`, `quote`, `chat_record`, `miniapp`, `finder`, `pat`
+  - Normalises revoke system XML into readable text
+- **Data integrity & safety guards**:
+  - `wx doctor` now includes an `integrity` report (`manifest_miss`, missing DB/table, AppMsg placeholder sampling, shard count) and index status
+  - `wx refresh` checks WeChat container read permission before launching the upstream decryptor, preventing silent vault wipe on missing Full Disk Access
+- **Remote bridge (`wx_serve.py`)**: allows `context` and read-only `index` in read-only mode, clamps `--before`/`--after`/`--context`, and applies dedicated scan caps for `--per-slice`/`--max-scan`
+- **Voice tools**: fixed `tools/export_voice.py --until YYYY-MM-DD` to include the full day (`23:59:59`); added `tools/asr_voice.py` for local `whisper.cpp` transcription
+- **Tests**: added synthetic-vault unit & integration test suite (`tests/test_wx_cli.py`)
+
 ## 1.0.0
 
 First public release.

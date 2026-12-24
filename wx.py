@@ -16,6 +16,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,7 +43,6 @@ def _discover_backend() -> Path:
         here.parent / "yichen-wechat-local-vault",
         here / "yichen-skills" / "yichen-wechat-local-vault",
         Path("~/yichen-wechat-local-vault").expanduser(),
-        Path("~/Desktop/pythonproject/yichen-skills/yichen-wechat-local-vault").expanduser(),
         Path("~/code/yichen-skills/yichen-wechat-local-vault").expanduser(),
     ]
     for candidate in candidates:
@@ -67,6 +67,7 @@ try:
     import call_log as cl  # noqa: E402
     import latest_messages as lm  # noqa: E402
     import scan_types as st  # noqa: E402
+    import search_index as si  # noqa: E402
 except Exception as exc:  # pragma: no cover
     print(json.dumps({
         "ok": False,
@@ -76,7 +77,9 @@ except Exception as exc:  # pragma: no cover
     }, ensure_ascii=False, indent=2))
     raise SystemExit(6)
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+ALL_MESSAGE_TYPES = sorted(si.EXTENDED_TYPE_FILTERS)
+BRIEF_FIELDS = ("time", "chat", "sender", "type", "content", "url", "anchor")
 
 # ── reader 模式 ─────────────────────────────────────────────────────────
 # WX_READER=1 时（由 `wx serve` 的沙箱进程设置），本进程**只读已解密的 vault**：
@@ -104,6 +107,8 @@ class WxError(Exception):
         "KEY_MISSING": 5,
         "DEPENDENCY_MISSING": 6,
         "NO_RESULT": 3,
+        "READER_FORBIDDEN": 9,
+        "PERMISSION_DENIED": 9,
         "INTERNAL": 1,
     }
 
@@ -184,7 +189,7 @@ def ensure_vault() -> Path:
         raise WxError("VAULT_MISSING", f"明文 vault 不存在：{decrypted}",
                       ["先跑：wx refresh --full", "检查解密清单：ls ~/Library/Application\\ Support/wechat-local-vault/manifests"],
                       decrypted_dir=str(decrypted))
-    if not (decrypted / "message").glob("message_*.db"):
+    if not any((decrypted / "message").glob("message_*.db")):
         raise WxError("VAULT_MISSING", f"vault 里没有消息库：{decrypted}/message",
                       ["解密可能只完成了一部分；跑：wx refresh --full"])
     return decrypted
@@ -232,6 +237,120 @@ def parse_time(value: str | None, *, end_of_day: bool = False) -> int | None:
                       ["时间格式只接受 YYYY-MM-DD / YYYY-MM-DD HH:MM / YYYY-MM-DD HH:MM:SS"]) from None
 
 
+def normalize_system(messages: list[dict]) -> list[dict]:
+    """把系统消息的原始 XML 压成人话，例如撤回、入群提示。"""
+    for m in messages:
+        content = m.get("content") or ""
+        new_content, sys_type = si.normalize_system_text(content)
+        if sys_type:
+            m["content"] = new_content
+            m.setdefault("system_type", sys_type)
+    return messages
+
+
+_APPMSG_TYPE = si.APPMSG_TYPE_LABELS
+
+
+def parse_appmsg(content: str, local_type: int | None) -> dict | None:
+    """委托给 search_index.parse_appmsg（HTML 解码 + URL 提取 + 引用/视频号解析）。"""
+    return si.parse_appmsg(content, local_type)
+
+
+def project_messages(messages: list[dict], *, brief: bool = False, fields: str | None = None) -> list[dict]:
+    """按 --brief 或 --fields 裁剪消息字段，降低 Agent 上下文占用。"""
+    if fields:
+        wanted = [f.strip() for f in fields.split(",") if f.strip()]
+        if not wanted:
+            return messages
+        return [{k: m[k] for k in wanted if k in m} for m in messages]
+    if brief:
+        out: list[dict] = []
+        for m in messages:
+            item: dict = {}
+            for k in BRIEF_FIELDS:
+                if k in m and m[k] not in ("", None, False):
+                    item[k] = m[k]
+                elif k in ("time", "sender", "content") and k in m:
+                    item[k] = m[k]
+            if "context" in m:
+                item["context"] = {
+                    "before": project_messages(m["context"].get("before", []), brief=True),
+                    "after": project_messages(m["context"].get("after", []), brief=True),
+                }
+            out.append(item)
+        return out
+    return messages
+
+
+def enrich_appmsg(messages: list[dict]) -> list[dict]:
+    """就地补全 appmsg 正文；返回补全的条数由调用方统计。"""
+    for m in messages:
+        content = m.get("content") or ""
+        if content.startswith(("[链接/文件]", "[链接]", "[文件]")):
+            raw = m.get("_raw") or content
+        else:
+            raw = content
+        parsed = parse_appmsg(raw, m.get("local_type"))
+        if parsed:
+            m.update(parsed)
+    return messages
+
+
+def load_raw_contents(decrypted: Path, messages: list[dict]) -> int:
+    """给 appmsg 类消息补回原始 XML 并解析正文，返回补全条数。
+
+    上游 vault_cli 的 row_to_message 只保留渲染后的 content，原始 XML 被丢弃，
+    导致引用/聊天记录转发的正文不可见。这里按 (db, table) 批量回查一次，
+    成本是每张表一条 SQL。
+    """
+    targets: dict[tuple[str, str], set[int]] = {}
+    for m in messages:
+        if (m.get("local_type") or 0) & 0xFFFFFFFF != 49:
+            continue
+        db, table = m.get("db"), m.get("table")
+        if not db or not table or m.get("local_id") is None:
+            continue
+        targets.setdefault((db, table), set()).add(int(m["local_id"]))
+    if not targets:
+        return 0
+
+    raw: dict[tuple[str, str, int], str] = {}
+    for (db, table), ids in targets.items():
+        path = decrypted / "message" / db
+        if not path.exists():
+            continue
+        con = vc.connect(path)
+        try:
+            chunk = list(ids)
+            for i in range(0, len(chunk), 500):
+                part = chunk[i:i + 500]
+                marks = ",".join("?" for _ in part)
+                for row in con.execute(
+                    f"SELECT local_id, message_content, compress_content FROM [{table}] WHERE local_id IN ({marks})",
+                    part,
+                ):
+                    raw[(db, table, int(row["local_id"]))] = (
+                        vc.decode_value(row["message_content"]) or vc.decode_value(row["compress_content"])
+                    )
+        except Exception:
+            continue
+        finally:
+            con.close()
+
+    filled = 0
+    for m in messages:
+        key = (m.get("db"), m.get("table"), int(m["local_id"]) if m.get("local_id") is not None else -1)
+        xml = raw.get(key)
+        if not xml:
+            continue
+        parsed = parse_appmsg(xml, m.get("local_type"))
+        if parsed:
+            m.update(parsed)
+            m["type"] = parsed.get("appmsg_type") or m.get("type")
+            filled += 1
+    return filled
+
+
 def window(start: str | None, until: str | None, hours: int | None) -> tuple[int | None, int | None]:
     end_ts = parse_time(until, end_of_day=True)
     if start:
@@ -261,6 +380,22 @@ def render_text(command: str, data: dict) -> str:
         lines.append(f"微信运行: {'是' if data['wechat_running'] else '否'}")
         lines.append(f"密钥: {data['keys']['count']} 个")
         lines.append(f"消息库: {data['databases']['present']}/{data['databases']['expected']}")
+        integ = data.get("integrity") or {}
+        if integ:
+            lines.append(f"完整性: {integ.get('verdict')}")
+            for it in integ.get("issues", []):
+                if it.get("severity") in ("high", "medium"):
+                    detail = it.get("miss_count") or it.get("db") or it.get("kind")
+                    lines.append(f"  [{it['severity']}] {it['kind']}: {detail}")
+                    if it.get("hint"):
+                        lines.append(f"        → {it['hint']}")
+        idx = data.get("search_index") or {}
+        if idx:
+            if idx.get("exists"):
+                state = "已同步" if idx.get("synced") else f"落后 ({len(idx.get('stale_shards') or [])} 分片)"
+                lines.append(f"搜索索引: {state}，{idx.get('indexed_messages', 0)} 条，{idx.get('size_mb', 0)} MB")
+            else:
+                lines.append("搜索索引: 未建立（跑 wx index --build 可提速百倍）")
     elif command in ("chats",):
         for row in data["chats"]:
             tag = "群" if row["is_group"] else "私聊"
@@ -269,12 +404,56 @@ def render_text(command: str, data: dict) -> str:
     elif command == "find":
         for c in data["candidates"]:
             tag = "群" if c["is_group"] else "联系人"
-            lines.append(f"[{tag}] {c['display_name']}  →  {c['username']}")
-    elif command in ("history", "search"):
+            extra = []
+            if c.get("msg_count"):
+                extra.append(f"{c['msg_count']}条")
+            if c.get("last_time"):
+                extra.append(c["last_time"][:10])
+            suffix = f"  ({' · '.join(extra)})" if extra else ""
+            lines.append(f"[{tag}] {c['display_name']}{suffix}  →  {c['username']}")
+    elif command == "context":
         for m in data["messages"]:
+            mark = ">>> " if m.get("anchor") else "    "
             who = f"{m['sender']}: " if m.get("sender") else ""
-            chat = f"[{m.get('chat','')}] " if m.get("chat") else ""
-            lines.append(f"[{m['time']}] {chat}{who}{m['content']}")
+            url = f" ({m['url']})" if m.get("url") else ""
+            lines.append(f"{mark}[{m.get('time', '')}] {who}{m.get('content', '')}{url}")
+    elif command in ("history", "search"):
+        if "groups" in data:
+            for g in data["groups"]:
+                tag = "群" if g.get("is_group") else "私聊"
+                lines.append(
+                    f"[{tag}] {g['chat']}  命中 {g['count']} 条  ({g['first_time'][:10]} ~ {g['last_time'][:10]})\n"
+                    f"    示例: {g['sample'][:100]}"
+                )
+        else:
+            for m in data["messages"]:
+                who = f"{m['sender']}: " if m.get("sender") else ""
+                chat = f"[{m.get('chat','')}] " if m.get("chat") else ""
+                url = f" ({m['url']})" if m.get("url") else ""
+                lines.append(f"[{m.get('time', '')}] {chat}{who}{m.get('content', '')}{url}")
+                ctx = m.get("context")
+                if ctx:
+                    for cm in ctx.get("before", []):
+                        lines.append(f"    ↑ [{cm.get('time', '')}] {cm.get('sender', '')}: {cm.get('content', '')[:120]}")
+                    for cm in ctx.get("after", []):
+                        lines.append(f"    ↓ [{cm.get('time', '')}] {cm.get('sender', '')}: {cm.get('content', '')[:120]}")
+    elif command == "index":
+        if "mode" in data:
+            lines.append(
+                f"索引 {data['mode']} 完成：{data.get('indexed_messages', 0)} 条"
+                f"（新增 {data.get('added_messages', 0)}，{data.get('size_mb', 0)} MB，{data.get('took_ms', 0)}ms）"
+            )
+            if data.get("updated_shards"):
+                lines.append(f"  更新分片: {', '.join(data['updated_shards'])}")
+        else:
+            state = "已同步" if data.get("synced") else ("未建立" if not data.get("exists") else "需更新")
+            lines.append(f"索引状态: {state}  ({data.get('path', '')})")
+            if data.get("exists"):
+                lines.append(f"  消息 {data.get('indexed_messages', 0)} 条 / 会话 {data.get('chats_indexed', 0)} / {data.get('size_mb', 0)} MB")
+                if data.get("stale_shards"):
+                    lines.append(f"  待同步分片: {', '.join(data['stale_shards'])}")
+            if data.get("hint"):
+                lines.append(f"  提示: {data['hint']}")
     elif command == "stats":
         lines.append(f"{data['chat']}  共 {data['total']} 条")
         for k, v in data["type_breakdown"].items():
@@ -295,17 +474,18 @@ def render_text(command: str, data: dict) -> str:
     elif command == "serve":
         svc = data.get("service")
         if svc:
-            if "detail" in svc:
-                lines.append(f"label: {svc.get('label','')}")
-                lines.append(f"installed: {svc.get('installed')}  loaded: {svc.get('loaded')}  {svc.get('detail','')}")
+            if "loaded" in svc:
+                lines.append(f"label: {svc.get('label', '')}")
+                lines.append(f"installed: {svc.get('installed')}   loaded: {svc.get('loaded')}  {svc.get('detail','')}")
             else:
-                lines.append(f"installed: {svc.get('installed')}  loaded: {svc.get('loaded')}")
+                lines.append(f"installed: {svc.get('installed')}   loaded: {svc.get('loaded')}")
             if svc.get("plist"):
                 lines.append(f"plist: {svc['plist']}")
             if svc.get("next"):
-                lines.append(f"verify: {svc['next']}")
+                lines.append(f"验证: {svc['next']}")
         if data.get("client_env"):
-            lines += ["", data["client_env"]]
+            lines.append("")
+            lines.append(data["client_env"])
     elif command == "security":
         lines.append(f"profile: {data['profile']}")
         for c in data["checks"]:
@@ -357,13 +537,132 @@ def render_text(command: str, data: dict) -> str:
 
 # ---------------------------------------------------------------- 命令实现
 
+def integrity_checks(decrypted: Path, vault: Path, sample_days: int = 3) -> dict:
+    """数据完整性自检：找出「静默丢数据」的痕迹。
+
+    检查项：
+      1. 最近 N 份 manifest 里是否有 miss（解密失败却继续跑）
+      2. appmsg 未解析占位符比例（引用/聊天记录转发是否丢失）
+      3. 关键表是否存在（contact/session/sns/favorite/media_0）
+      4. vault 库文件数与 manifest 记录是否对得上
+    """
+    issues: list[dict] = []
+
+    # 1) manifest 的 miss
+    manifests = sorted((vault / "manifests").glob("decrypt-*.json"))[-sample_days:]
+    for path in manifests:
+        try:
+            data = json.loads(path.read_text())
+        except Exception:
+            continue
+        misses = [r for r in data.get("records", []) if r.get("status") == "miss"]
+        if misses:
+            issues.append({
+                "kind": "manifest_miss",
+                "severity": "high",
+                "manifest": path.name,
+                "created_at": data.get("created_at"),
+                "miss_count": len(misses),
+                "sample": [f"{r.get('name')}: {str(r.get('reason'))[:60]}" for r in misses[:3]],
+                "hint": "解密失败会删除已解密副本（上游行为）；用有完全磁盘访问权限的终端跑 wx refresh --full",
+            })
+
+    # 2) 关键表
+    required = {
+        "contact/contact.db": "contact",
+        "session/session.db": "SessionTable",
+        "sns/sns.db": "SnsTimeLine",
+        "favorite/favorite.db": "fav_db_item",
+        "message/media_0.db": "VoiceInfo",
+    }
+    for rel, table in required.items():
+        path = decrypted / rel
+        if not path.exists():
+            issues.append({"kind": "missing_db", "severity": "high", "db": rel,
+                           "hint": "库不存在，跑 wx refresh --full"})
+            continue
+        try:
+            con = vc.connect(path)
+            ok = vc.table_exists(con, table)
+            con.close()
+        except Exception as exc:
+            issues.append({"kind": "db_unreadable", "severity": "high", "db": rel, "reason": str(exc)[:80]})
+            continue
+        if not ok:
+            issues.append({"kind": "missing_table", "severity": "medium", "db": rel, "table": table,
+                           "hint": "表名可能随微信版本变化，检查 wechat_schema 的映射"})
+
+    # 3) appmsg 占位符比例（抽样最近有消息的会话）
+    try:
+        sessions = vc.session_rows(decrypted, False, 5)
+    except (SystemExit, Exception):
+        sessions = []
+    sampled = total = placeholder = enriched = 0
+    for session in sessions[:3]:
+        chat = {"username": session["username"], "display_name": session["chat"],
+                "is_group": session["is_group"]}
+        try:
+            rows = vc.collect_history(decrypted, chat, None, None, 300, 0, None, False)
+        except Exception:
+            continue
+        normalize_system(rows)
+        load_raw_contents(decrypted, rows)
+        sampled += 1
+        total += len(rows)
+        for m in rows:
+            if si.is_unparsed_placeholder(m):
+                placeholder += 1
+            if m.get("system_type") in ("quote", "chat_record", "attachment", "appmsg"):
+                enriched += 1
+    if total:
+        ratio = placeholder / total
+        issues.append({
+            "kind": "appmsg_parse",
+            "severity": "high" if ratio > 0.05 else ("medium" if ratio > 0.01 else "ok"),
+            "sampled_chats": sampled, "sampled_messages": total,
+            "unparsed_placeholders": placeholder, "ratio": round(ratio, 4),
+            "enriched": enriched,
+            "hint": "" if ratio <= 0.01 else "占位符比例偏高，检查 parse_appmsg 是否覆盖该子类型",
+        })
+
+    # 4) manifest 库文件落盘对账（按 records 中 ok/unchanged 逐一核对，不再拿全库数对比分片数）
+    if manifests:
+        try:
+            last = json.loads(manifests[-1].read_text())
+            records = last.get("records") or []
+            expected_rels = [
+                r.get("rel") or r.get("relative_path") or ""
+                for r in records
+                if r.get("status") in ("ok", "unchanged") and (r.get("rel") or r.get("relative_path"))
+            ]
+            missing_on_disk = [rel for rel in expected_rels if not (decrypted / rel).exists()]
+            if missing_on_disk:
+                issues.append({
+                    "kind": "manifest_files_missing",
+                    "severity": "high",
+                    "missing_count": len(missing_on_disk),
+                    "sample": missing_on_disk[:5],
+                    "hint": "最新解密清单里的库在磁盘上缺失，跑 wx refresh --full 补齐",
+                })
+        except Exception:
+            pass
+
+    high = [i for i in issues if i.get("severity") == "high"]
+    return {
+        "checked_manifests": [p.name for p in manifests],
+        "issues": issues,
+        "high_severity": len(high),
+        "verdict": "ok" if not high else f"{len(high)} 项需处理",
+    }
+
+
 def cmd_doctor(args) -> tuple[dict, dict]:
     decrypted, vault = vault_paths()
     started = time.time()
     expected = ["contact/contact.db", "session/session.db", "sns/sns.db",
                 "favorite/favorite.db", "message/message_resource.db", "message/media_0.db"]
     present = [rel for rel in expected if (decrypted / rel).exists()]
-    shards = sorted((decrypted / "message").glob("message_*.db")) if decrypted.exists() else []
+    shards = si.message_shard_dbs(decrypted) if decrypted.exists() else []
     keys_file = Path("~/.config/wechat-keys.json").expanduser()
     keys: dict = {}
     keys_readable = True
@@ -409,6 +708,8 @@ def cmd_doctor(args) -> tuple[dict, dict]:
                       "missing": [rel for rel in expected if rel not in present]},
         "message_shards": [p.name for p in shards],
         "contacts_loaded": contacts,
+        "integrity": integrity_checks(decrypted, vault),
+        "search_index": si.index_status(decrypted, vault),
         "python": sys.executable,
         "skill_dir": str(SKILL_DIR),
     }
@@ -451,6 +752,29 @@ def cmd_refresh(args) -> tuple[dict, dict]:
     script = SKILL_DIR / "scripts/decrypt_all_dbs.py"
     if not script.exists():
         raise WxError("DEPENDENCY_MISSING", f"找不到解密脚本：{script}")
+
+    # 前置守卫：没有完全磁盘访问权限时**绝不能**跑解密。
+    # 上游 decrypt_all_dbs.py 在单库失败时会删掉已解密的旧副本，
+    # 权限不足会导致整库被清空（2026-12-03 01:01 已发生过一次）。
+    config = vc.load_config()
+    db_path = config.get("db_base_path")
+    if not db_path:
+        raise WxError("BAD_ARGUMENT", "配置里没有 db_base_path",
+                      ["在 ~/.config/wechat-local-vault.json 里补上 db_base_path"])
+    db_base = Path(db_path).expanduser()
+    try:
+        os.listdir(db_base)
+    except PermissionError:
+        raise WxError(
+            "PERMISSION_DENIED",
+            f"当前进程读不到微信容器：{db_base}",
+            ["这需要「完全磁盘访问权限」（macOS TCC）",
+             "不要在本进程里跑 refresh —— 上游脚本失败时会删除已解密副本",
+             "改用获授权的终端执行，或让有权限的进程定时刷新"],
+            db_base=str(db_base), pid=os.getpid(),
+        ) from None
+    except OSError as exc:
+        raise WxError("INTERNAL", f"检查微信容器失败：{exc}") from None
     proc = subprocess.run([str(VENV_PY), str(script), "--mode", mode],
                           capture_output=True, text=True)
     tail = (proc.stdout or "").strip().splitlines()[-3:]
@@ -465,6 +789,12 @@ def cmd_refresh(args) -> tuple[dict, dict]:
         stderr = (proc.stderr or "").strip().splitlines()[-5:]
         raise WxError("INTERNAL", "解密失败", ["看 stderr_tail", "可能需要重新抓 key：wx key"],
                       stderr_tail=stderr, stdout_tail=tail)
+    # 若本地搜索索引已存在，自动增量同步（失败不影响 refresh 退出码）
+    if si.index_db_path(vault).exists():
+        try:
+            data["index"] = si.build_or_update_index(decrypted, vault, rebuild=False)
+        except Exception as exc:
+            data["index"] = {"error": str(exc), "hint": "可手动跑 wx index --build 补建"}
     return data, {}
 
 
@@ -481,20 +811,156 @@ def cmd_chats(args) -> tuple[dict, dict]:
 
 def cmd_find(args) -> tuple[dict, dict]:
     decrypted = ensure_vault()
+    _, vault = vault_paths()
     contacts, _ = vc.load_contacts(decrypted)
-    q = args.query.lower()
-    pool = [
-        c for c in contacts.values()
-        if any(q in str(c.get(f) or "").lower() for f in ("display_name", "remark", "nick_name", "alias", "username"))
-    ]
-    pool.sort(key=lambda c: (not c["is_group"], c["display_name"]))
-    items = [{"display_name": c["display_name"], "username": c["username"], "is_group": c["is_group"],
-              "remark": c.get("remark", ""), "nick_name": c.get("nick_name", "")} for c in pool[: args.limit]]
+    if getattr(args, "groups_only", False) and getattr(args, "contacts_only", False):
+        raise WxError("BAD_ARGUMENT", "--groups-only 与 --contacts-only 不能同时使用")
+    q = (args.query or "").strip().lower()
+    pool = list(contacts.values())
+    if q:
+        pool = [
+            c for c in pool
+            if any(q in str(c.get(f) or "").lower() for f in ("display_name", "remark", "nick_name", "alias", "username"))
+        ]
+    if getattr(args, "groups_only", False):
+        pool = [c for c in pool if c["is_group"]]
+    elif getattr(args, "contacts_only", False):
+        pool = [c for c in pool if not c["is_group"] and not c.get("is_subscription")]
+
+    sort_by = getattr(args, "sort", "name")
+    stats_map = si.load_chat_stats_map(decrypted, vault) if (sort_by in ("messages", "recent") or si.index_db_path(vault).exists()) else {}
+
+    if sort_by == "messages":
+        pool.sort(key=lambda c: (-stats_map.get(c["username"], {}).get("msg_count", 0),
+                                 -stats_map.get(c["username"], {}).get("last_ts", 0),
+                                 c["display_name"]))
+    elif sort_by == "recent":
+        pool.sort(key=lambda c: (-stats_map.get(c["username"], {}).get("last_ts", 0),
+                                 -stats_map.get(c["username"], {}).get("msg_count", 0),
+                                 c["display_name"]))
+    else:
+        pool.sort(key=lambda c: (not c["is_group"], c["display_name"]))
+
+    items = []
+    for c in pool[: args.limit]:
+        item: dict = {
+            "display_name": c["display_name"],
+            "username": c["username"],
+            "is_group": c["is_group"],
+            "remark": c.get("remark", ""),
+            "nick_name": c.get("nick_name", ""),
+        }
+        st_info = stats_map.get(c["username"])
+        if st_info:
+            if st_info.get("msg_count"):
+                item["msg_count"] = st_info["msg_count"]
+            if st_info.get("last_ts"):
+                item["last_time"] = dt.datetime.fromtimestamp(st_info["last_ts"]).strftime("%Y-%m-%d %H:%M:%S")
+        items.append(item)
+
     if not items:
         raise WxError("CHAT_NOT_FOUND", f"没有匹配「{args.query}」的会话",
                       ["换更短的关键词", "或 wx chats 看最近会话"])
-    return {"query": args.query, "count": len(items), "ambiguous": len(items) > 1,
-            "candidates": items}, {}
+    return {"query": args.query or "", "sort": sort_by, "count": len(items),
+            "ambiguous": len(items) > 1, "candidates": items}, {}
+
+
+def _safe_row_to_message(
+    row,
+    db_name: str,
+    table: str,
+    chat: dict,
+    contacts: dict[str, dict],
+    name2id: dict[int, str],
+    resolve_media: bool = False,
+    db_dir: Path | None = None,
+) -> dict:
+    """解码单行消息：保留上游结构与媒体路径，并用安全前缀解析防止 `:\\n` 正文被误截。"""
+    msg = vc.row_to_message(row, db_name, table, chat, contacts, name2id, resolve_media, db_dir)
+    base_type, _ = vc.split_msg_type(row["local_type"])
+    if base_type in (1, 49, 10000, 10002):
+        su, snd, text, url, parsed = si.decode_and_enrich_row(row, db_name, table, chat, contacts, name2id)
+        msg["sender_username"] = su
+        msg["sender"] = snd
+        msg["content"] = text
+        if url:
+            msg["url"] = url
+        if parsed:
+            msg.update(parsed)
+            if parsed.get("appmsg_type"):
+                msg["type"] = parsed["appmsg_type"]
+    return msg
+
+
+def _collect_chat_rows(
+    decrypted: Path,
+    chat: dict,
+    start_ts: int | None,
+    end_ts: int | None,
+    limit: int,
+    offset: int,
+    type_name: str | None,
+    resolve_media: bool = False,
+    *,
+    from_start: bool = False,
+    sender_query: str | None = None,
+) -> list[dict]:
+    """读取单会话消息：支持正向/逆向分页、扩展 appmsg 子类型与 --sender 过滤。"""
+    contacts, _ = vc.load_contacts(decrypted)
+    db_dir = vc.resolve_db_dir()
+    table = vc.message_table(chat["username"])
+    rows: list[dict] = []
+    sender_spec = si.SearchSpec(sender_query=sender_query) if sender_query else None
+    order_dir = "ASC" if from_start else "DESC"
+    # 有 sender 过滤时不能提前 SQL LIMIT，否则会截掉该发送者的历史
+    sql_limit = None if sender_spec else (limit + offset)
+
+    for db_path in si.message_shard_dbs(decrypted):
+        con = vc.connect(db_path)
+        try:
+            if not vc.table_exists(con, table):
+                continue
+            cols = vc.message_columns(con, table)
+            ts_col = cols.get("create_time") or "create_time"
+            lid_col = cols.get("local_id") or "local_id"
+            lt_col = cols.get("local_type")
+            select_parts = []
+            for key in ("local_id", "server_id", "local_type", "create_time",
+                        "real_sender_id", "message_content", "compress_content", "compression_flag"):
+                c = cols.get(key)
+                select_parts.append(f"{c} AS {key}" if c else f"NULL AS {key}")
+            clauses: list[str] = []
+            params: list = []
+            if start_ts is not None and cols.get("create_time"):
+                clauses.append(f"{ts_col} >= ?")
+                params.append(start_ts)
+            if end_ts is not None and cols.get("create_time"):
+                clauses.append(f"{ts_col} <= ?")
+                params.append(end_ts)
+            if type_name and lt_col:
+                tc, tp = si.sql_type_clause(lt_col, type_name)
+                clauses.extend(tc)
+                params.extend(tp)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = f"SELECT {', '.join(select_parts)} FROM [{table}] {where_sql} ORDER BY {ts_col} {order_dir}, {lid_col} {order_dir}"
+            if sql_limit is not None:
+                sql += " LIMIT ?"
+                params.append(sql_limit)
+            name2id = vc.load_name2id(con)
+            for row in con.execute(sql, params):
+                msg = _safe_row_to_message(row, db_path.name, table, chat, contacts, name2id, resolve_media, db_dir)
+                if not si.matches_extended_type(msg["local_type"], type_name):
+                    continue
+                if sender_spec and not sender_spec.matches_sender(msg.get("sender", ""), msg.get("sender_username", ""), contacts):
+                    continue
+                rows.append(msg)
+        finally:
+            con.close()
+
+    rows.sort(key=lambda item: (item["timestamp"], int(item["local_id"] or 0)), reverse=not from_start)
+    page = rows[offset : offset + limit]
+    page.sort(key=lambda item: (item["timestamp"], int(item["local_id"] or 0)))
+    return page
 
 
 def cmd_history(args) -> tuple[dict, dict]:
@@ -502,129 +968,393 @@ def cmd_history(args) -> tuple[dict, dict]:
     chat = resolve(args.chat, decrypted)
     start_ts, end_ts = window(args.since, args.until, args.hours)
     media_disabled = READER_MODE and getattr(args, "media", False)
-    rows = vc.collect_history(decrypted, chat, start_ts, end_ts, args.limit, args.offset,
-                              args.type, args.media and not media_disabled)
+    from_start = bool(getattr(args, "from_start", False) or getattr(args, "order", "desc") == "asc")
+    rows = _collect_chat_rows(
+        decrypted, chat, start_ts, end_ts, args.limit, args.offset,
+        args.type, args.media and not media_disabled,
+        from_start=from_start, sender_query=getattr(args, "sender", None),
+    )
+    normalize_system(rows)
+    filled = load_raw_contents(decrypted, rows)
+    projected = project_messages(rows, brief=getattr(args, "brief", False), fields=getattr(args, "fields", None))
     data = {
         "chat": chat["display_name"],
         "username": chat["username"],
         "is_group": chat["is_group"],
-        "count": len(rows),
-        "messages": rows,
+        "order": "asc" if from_start else "desc",
+        "count": len(projected),
+        "messages": projected,
     }
-    meta = {"window": {"start": args.since or "", "end": args.until or "", "hours": args.hours}}
+    meta = {"window": {"start": args.since or "", "end": args.until or "", "hours": args.hours,
+                       "from_start": from_start}}
+    if filled:
+        meta["appmsg_enriched"] = filled
     if media_disabled:
         meta["media_hints_disabled"] = "reader 沙箱不可读微信容器；附件路径提示已关闭"
     return data, meta
 
 
-def _search_one_chat(decrypted: Path, chat: dict, keyword: str, start_ts: int | None, end_ts: int | None,
-                     type_name: str | None, per_slice: int) -> list[dict]:
-    rows = vc.collect_history(decrypted, chat, start_ts, end_ts, per_slice, 0, type_name, False)
-    kw = keyword.lower()
-    return [r for r in rows if kw in (r.get("content") or "").lower()]
-
-
-def _search_all(decrypted: Path, keyword: str, start_ts: int | None, end_ts: int | None,
-                type_name: str | None, per_slice: int, max_scan: int) -> tuple[list[dict], int, bool]:
+def _fetch_context_rows(
+    decrypted: Path,
+    chat: dict,
+    *,
+    around_id: int | None = None,
+    db_name: str | None = None,
+    around_ts: int | None = None,
+    before: int = 15,
+    after: int = 25,
+) -> tuple[dict, list[dict], int]:
+    """以某条消息或时间戳为锚点，按条数取前后邻近消息（支持跨分片）。"""
     contacts, _ = vc.load_contacts(decrypted)
-    kw = keyword.lower()
-    found: list[dict] = []
-    scanned = 0
-    partial = False
-    for db in sorted((decrypted / "message").glob("message_*.db")):
-        con = vc.connect(db)
+    table = vc.message_table(chat["username"])
+    shard_paths = []
+    for p in si.message_shard_dbs(decrypted):
+        con = vc.connect(p)
         try:
-            tables = [r["name"] for r in con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")]
-            name2id = vc.load_name2id(con)
-            for table in tables:
-                if scanned >= max_scan:
-                    partial = True
-                    break
-                username = vc.username_for_table(table, con) or vc.username_for_table_from_contacts(table, contacts)
-                chat = {"username": username,
-                        "display_name": vc.display_name(username, contacts) if username else table,
-                        "is_group": "@chatroom" in username}
-                cols = vc.message_columns(con, table)
-                sql, params = vc.build_select_sql(table, cols, start_ts, end_ts, None, type_name, per_slice, 0)
-                try:
-                    batch = con.execute(sql, params)
-                except Exception:
-                    continue
-                for row in batch:
-                    scanned += 1
-                    msg = vc.row_to_message(row, db.name, table, chat, contacts, name2id)
-                    if kw in (msg.get("content") or "").lower():
-                        msg["chat"] = chat["display_name"]
-                        msg["chat_username"] = chat["username"]
-                        found.append(msg)
+            if vc.table_exists(con, table):
+                shard_paths.append(p)
         finally:
             con.close()
-        if partial:
-            break
-    return found, scanned, partial
+    if not shard_paths:
+        raise WxError("NO_RESULT", f"会话「{chat['display_name']}」没有本地消息表")
+
+    # 1) 定位锚点
+    anchors: list[dict] = []
+    for p in shard_paths:
+        if db_name and p.name != db_name:
+            continue
+        con = vc.connect(p)
+        try:
+            cols = vc.message_columns(con, table)
+            ts_col = cols.get("create_time") or "create_time"
+            lid_col = cols.get("local_id") or "local_id"
+            select_parts = [f"{cols[k]} AS {k}" if cols.get(k) else f"NULL AS {k}"
+                            for k in ("local_id", "server_id", "local_type", "create_time",
+                                      "real_sender_id", "message_content", "compress_content", "compression_flag")]
+            name2id = vc.load_name2id(con)
+            if around_id is not None:
+                row = con.execute(f"SELECT {', '.join(select_parts)} FROM [{table}] WHERE {lid_col} = ?", (around_id,)).fetchone()
+                if row:
+                    anchors.append(_safe_row_to_message(row, p.name, table, chat, contacts, name2id))
+            elif around_ts is not None:
+                for op, direction in (("<=", "DESC"), (">=", "ASC")):
+                    row = con.execute(
+                        f"SELECT {', '.join(select_parts)} FROM [{table}] WHERE {ts_col} {op} ? "
+                        f"ORDER BY {ts_col} {direction}, {lid_col} {direction} LIMIT 1",
+                        (around_ts,),
+                    ).fetchone()
+                    if row:
+                        anchors.append(_safe_row_to_message(row, p.name, table, chat, contacts, name2id))
+        finally:
+            con.close()
+
+    if not anchors:
+        raise WxError("NO_RESULT", "找不到匹配的锚点消息",
+                      ["确认 --around-id / --around-time 与会话一致"])
+    if around_id is not None and len(anchors) > 1:
+        raise WxError(
+            "BAD_ARGUMENT",
+            f"local_id={around_id} 在多个分片中都存在，请加 --db 指定分片",
+            [f"可选分片：{', '.join(a['db'] for a in anchors)}", "或改用 --around-time"],
+            candidates=[{"db": a["db"], "time": a["time"], "content": a["content"][:80]} for a in anchors],
+        )
+    if around_ts is not None:
+        anchor = min(anchors, key=lambda m: (abs(m["timestamp"] - around_ts), m["timestamp"], int(m["local_id"] or 0)))
+    else:
+        anchor = anchors[0]
+
+    a_ts = anchor["timestamp"]
+    a_key = (anchor["db"], int(anchor["local_id"] or 0))
+    a_sort = (a_ts, anchor["db"], int(anchor["local_id"] or 0))
+
+    # 2) 拉取锚点前 before 条、后 after 条（跨分片合并排序后截断）
+    before_pool: list[dict] = []
+    after_pool: list[dict] = []
+    pad = 10
+    for p in shard_paths:
+        con = vc.connect(p)
+        try:
+            cols = vc.message_columns(con, table)
+            ts_col = cols.get("create_time") or "create_time"
+            lid_col = cols.get("local_id") or "local_id"
+            select_parts = [f"{cols[k]} AS {k}" if cols.get(k) else f"NULL AS {k}"
+                            for k in ("local_id", "server_id", "local_type", "create_time",
+                                      "real_sender_id", "message_content", "compress_content", "compression_flag")]
+            name2id = vc.load_name2id(con)
+            if before > 0:
+                for row in con.execute(
+                    f"SELECT {', '.join(select_parts)} FROM [{table}] WHERE {ts_col} <= ? "
+                    f"ORDER BY {ts_col} DESC, {lid_col} DESC LIMIT ?",
+                    (a_ts, before + pad),
+                ):
+                    m = _safe_row_to_message(row, p.name, table, chat, contacts, name2id)
+                    m_key = (m["db"], int(m["local_id"] or 0))
+                    m_sort = (m["timestamp"], m["db"], int(m["local_id"] or 0))
+                    if m_key != a_key and m_sort < a_sort:
+                        before_pool.append(m)
+            if after > 0:
+                for row in con.execute(
+                    f"SELECT {', '.join(select_parts)} FROM [{table}] WHERE {ts_col} >= ? "
+                    f"ORDER BY {ts_col} ASC, {lid_col} ASC LIMIT ?",
+                    (a_ts, after + pad),
+                ):
+                    m = _safe_row_to_message(row, p.name, table, chat, contacts, name2id)
+                    m_key = (m["db"], int(m["local_id"] or 0))
+                    m_sort = (m["timestamp"], m["db"], int(m["local_id"] or 0))
+                    if m_key != a_key and m_sort > a_sort:
+                        after_pool.append(m)
+        finally:
+            con.close()
+
+    before_pool.sort(key=lambda m: (m["timestamp"], m["db"], int(m["local_id"] or 0)), reverse=True)
+    before_msgs = list(reversed(before_pool[:before]))
+    after_pool.sort(key=lambda m: (m["timestamp"], m["db"], int(m["local_id"] or 0)))
+    after_msgs = after_pool[:after]
+
+    anchor["anchor"] = True
+    combined = before_msgs + [anchor] + after_msgs
+    normalize_system(combined)
+    load_raw_contents(decrypted, combined)
+    return anchor, combined, len(before_msgs)
+
+
+def cmd_context(args) -> tuple[dict, dict]:
+    decrypted = ensure_vault()
+    if (args.around_id is None) == (not args.around_time):
+        raise WxError("BAD_ARGUMENT", "必须在 --around-id 与 --around-time 之间二选一",
+                      ["例：wx context <chat> --around-time '2026-05-15 17:17' --before 10 --after 25",
+                       "或：wx context <chat> --around-id 12345 --db message_1.db"])
+    chat = resolve(args.chat, decrypted)
+    around_ts = parse_time(args.around_time) if args.around_time else None
+    anchor, combined, anchor_idx = _fetch_context_rows(
+        decrypted, chat,
+        around_id=args.around_id, db_name=args.db, around_ts=around_ts,
+        before=max(0, args.before), after=max(0, args.after),
+    )
+    projected = project_messages(combined, brief=getattr(args, "brief", False), fields=getattr(args, "fields", None))
+    data = {
+        "chat": chat["display_name"],
+        "username": chat["username"],
+        "is_group": chat["is_group"],
+        "anchor": {"db": anchor["db"], "local_id": anchor["local_id"],
+                   "time": anchor["time"], "timestamp": anchor["timestamp"]},
+        "anchor_index": anchor_idx,
+        "before": anchor_idx,
+        "after": len(combined) - anchor_idx - 1,
+        "count": len(projected),
+        "messages": projected,
+    }
+    return data, {}
+
+
+def cmd_index(args) -> tuple[dict, dict]:
+    decrypted = ensure_vault()
+    _, vault = vault_paths()
+    if args.build or args.rebuild:
+        if READER_MODE:
+            raise WxError("READER_FORBIDDEN", "reader 沙箱只读，不能构建或重建索引",
+                          ["请在本机终端执行：wx index --build"])
+        result = si.build_or_update_index(decrypted, vault, rebuild=bool(args.rebuild))
+        return result, {}
+    return si.index_status(decrypted, vault), {}
 
 
 def cmd_search(args) -> tuple[dict, dict]:
     decrypted = ensure_vault()
+    _, vault = vault_paths()
+    keyword = (args.keyword or "").strip()
+    and_terms = getattr(args, "and_terms", None) or []
+    any_terms = getattr(args, "any_terms", None) or []
+    not_terms = getattr(args, "not_terms", None) or []
+    regex_pat = getattr(args, "regex", None) or ""
+    sender_q = getattr(args, "sender", None) or ""
+
+    if not any((keyword, and_terms, any_terms, regex_pat, sender_q, args.type)):
+        raise WxError("BAD_ARGUMENT", "至少提供一个检索条件（keyword / --and / --any / --regex / --sender / --type）",
+                      ["例：wx search Gemini --and 插件 --since 2026-01-01",
+                       "或：wx search --chat <群> --sender <人名> --since 2026-01-01"])
+    if regex_pat:
+        try:
+            re.compile(regex_pat, re.I)
+        except re.error as exc:
+            raise WxError("BAD_ARGUMENT", f"正则表达式语法错误：{exc}") from None
+
     start_ts, end_ts = window(args.since, args.until, args.hours)
     if start_ts is None and end_ts is None:
         start_ts = int(time.time()) - 7 * 86400
         auto_window = True
     else:
         auto_window = False
-
-    # 按期切片，绕开「先取候选再过滤」导致的漏检
-    slice_days = max(1, args.slice_days)
-    slices: list[tuple[int, int]] = []
-    cur = start_ts
     stop = end_ts or int(time.time())
-    while cur < stop:
-        nxt = min(cur + slice_days * 86400, stop)
-        slices.append((cur, nxt))
-        cur = nxt
+
+    contacts, _ = vc.load_contacts(decrypted)
+    targets = [resolve(q, decrypted) for q in args.chat] if args.chat else None
+    chat_usernames = {c["username"] for c in targets} if targets else None
+
+    spec = si.SearchSpec(
+        keyword=keyword,
+        and_terms=and_terms,
+        any_terms=any_terms,
+        not_terms=not_terms,
+        regex_pattern=regex_pat,
+        sender_query=sender_q,
+        type_name=args.type,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        chat_usernames=chat_usernames,
+    )
+
+    can_use_index = (
+        not getattr(args, "no_index", False)
+        and (not args.type or si.EXTENDED_TYPE_FILTERS[args.type][0] in si.INDEXED_BASE_TYPES)
+    )
 
     results: list[dict] = []
-    scanned = 0
+    engine_meta: dict = {}
     partial = False
-    targets = [resolve(q, decrypted) for q in args.chat] if args.chat else None
+    scanned = 0
+    slice_count = 1
+    slice_days = max(1, args.slice_days)
+    used_index = False
 
-    for lo, hi in slices:
-        if targets:
-            for chat in targets:
-                results.extend(_search_one_chat(decrypted, chat, args.keyword, lo, hi, args.type, args.per_slice))
+    if can_use_index:
+        try:
+            results, engine_meta = si.search_via_index(
+                decrypted, vault, spec, contacts, reader_mode=READER_MODE
+            )
+            used_index = True
+            scanned = engine_meta.get("candidates_checked", 0)
+        except FileNotFoundError:
+            used_index = False
+
+    if not used_index:
+        # 直扫回退：单会话默认全扫不截断（除非显式传 --per-slice）；全库按切片扫描并严格上报 partial
+        explicit_per_slice = getattr(args, "per_slice", None)
+        if targets and explicit_per_slice is None:
+            slices = None
+            per_slice = None
+            slice_count = 1
         else:
-            found, n, part = _search_all(decrypted, args.keyword, lo, hi, args.type, args.per_slice, args.max_scan)
-            results.extend(found)
-            scanned += n
-            partial = partial or part
+            slices_list: list[tuple[int | None, int | None]] = []
+            cur = start_ts
+            while cur < stop:
+                nxt = min(cur + slice_days * 86400, stop)
+                slices_list.append((cur, nxt))
+                cur = nxt
+            slices = slices_list or [(start_ts, stop)]
+            slice_count = len(slices)
+            per_slice = explicit_per_slice if explicit_per_slice is not None else 5000
 
-    # 同一消息可能被多个切片/多次命中，按 (chat_username, db, local_id) 去重
-    seen = set()
-    deduped = []
+        results, engine_meta = si.search_direct_scan(
+            decrypted, spec, contacts,
+            per_slice=per_slice,
+            max_scan=args.max_scan,
+            slices=slices,
+        )
+        partial = bool(engine_meta.get("partial", False))
+        scanned = int(engine_meta.get("scanned_messages", 0))
+
+    # 去重：同一消息按 (chat_username, db, local_id)
+    seen: set[tuple] = set()
+    deduped: list[dict] = []
     for m in results:
         key = (m.get("chat_username") or m.get("username"), m.get("db"), m.get("local_id"))
         if key in seen:
             continue
         seen.add(key)
         deduped.append(m)
-    deduped.sort(key=lambda m: m["timestamp"], reverse=True)
-    page = deduped[: args.limit]
-    page.sort(key=lambda m: m["timestamp"])
 
+    group_by = getattr(args, "group_by", None)
+    meta: dict = {
+        "window": {
+            "start": dt.datetime.fromtimestamp(start_ts).isoformat(timespec="seconds"),
+            "end": dt.datetime.fromtimestamp(stop).isoformat(timespec="seconds"),
+            "slices": slice_count,
+            "slice_days": slice_days,
+            "auto_7d": auto_window,
+        },
+        "engine": engine_meta.get("engine", "direct_scan"),
+        "scanned_messages": scanned,
+        "note": "partial=true 表示触发扫描或切片上限，结果不完整",
+    }
+    if engine_meta.get("fts_query"):
+        meta["fts_query"] = engine_meta["fts_query"]
+    if engine_meta.get("truncated_reasons"):
+        meta["truncated_reasons"] = engine_meta["truncated_reasons"]
+    if engine_meta.get("truncated_slices"):
+        meta["truncated_slices"] = engine_meta["truncated_slices"]
+    if not used_index and not getattr(args, "no_index", False) and not si.index_db_path(vault).exists():
+        meta["hint"] = "尚未建立本地 FTS5 索引，跑 wx index --build 可将全库检索提速百倍并避免扫描截断"
+
+    if group_by == "chat":
+        buckets: dict[str, dict] = {}
+        for m in deduped:
+            u = m.get("chat_username") or ""
+            b = buckets.get(u)
+            if b is None:
+                buckets[u] = {
+                    "chat": m.get("chat") or u,
+                    "chat_username": u,
+                    "is_group": "@chatroom" in u,
+                    "count": 1,
+                    "first_ts": m["timestamp"],
+                    "last_ts": m["timestamp"],
+                    "first_time": m["time"],
+                    "last_time": m["time"],
+                    "sample": (m.get("content") or "")[:140],
+                }
+            else:
+                b["count"] += 1
+                if m["timestamp"] < b["first_ts"]:
+                    b["first_ts"] = m["timestamp"]
+                    b["first_time"] = m["time"]
+                if m["timestamp"] > b["last_ts"]:
+                    b["last_ts"] = m["timestamp"]
+                    b["last_time"] = m["time"]
+                    b["sample"] = (m.get("content") or "")[:140]
+        groups = sorted(buckets.values(), key=lambda g: (-g["count"], -g["last_ts"]))
+        for g in groups:
+            g.pop("first_ts", None)
+            g.pop("last_ts", None)
+        page_groups = groups[: args.limit]
+        data = {
+            "keyword": keyword,
+            "group_by": "chat",
+            "chat_count": len(groups),
+            "count": len(page_groups),
+            "total_matched": len(deduped),
+            "partial": partial,
+            "groups": page_groups,
+        }
+        return data, meta
+
+    deduped.sort(key=lambda m: (m["timestamp"], int(m.get("local_id") or 0)), reverse=True)
+    page = deduped[: args.limit]
+    page.sort(key=lambda m: (m["timestamp"], int(m.get("local_id") or 0)))
+
+    ctx_n = min(max(0, getattr(args, "context", 0)), 20)
+    if ctx_n > 0:
+        # 防止大结果集展开上下文撑爆输出：最多展开前 20 条命中
+        for m in page[:20]:
+            u = m.get("chat_username") or ""
+            chat_obj = contacts.get(u) or {"username": u, "display_name": m.get("chat") or u, "is_group": "@chatroom" in u}
+            try:
+                _, ctx_rows, a_idx = _fetch_context_rows(
+                    decrypted, chat_obj,
+                    around_id=int(m["local_id"]), db_name=m.get("db"),
+                    before=ctx_n, after=ctx_n,
+                )
+                m["context"] = {"before": ctx_rows[:a_idx], "after": ctx_rows[a_idx + 1 :]}
+            except Exception:
+                pass
+
+    projected = project_messages(page, brief=getattr(args, "brief", False), fields=getattr(args, "fields", None))
     data = {
-        "keyword": args.keyword,
-        "count": len(page),
+        "keyword": keyword,
+        "count": len(projected),
         "total_matched": len(deduped),
         "partial": partial,
-        "messages": page,
-    }
-    meta = {
-        "window": {"start": dt.datetime.fromtimestamp(start_ts).isoformat(timespec="seconds"),
-                   "end": dt.datetime.fromtimestamp(stop).isoformat(timespec="seconds"),
-                   "slices": len(slices), "slice_days": slice_days, "auto_7d": auto_window},
-        "scanned_messages": scanned,
-        "note": "按时间切片检索；partial=true 表示触发扫描上限，结果不完整",
+        "messages": projected,
     }
     return data, meta
 
@@ -643,8 +1373,12 @@ def cmd_export(args) -> tuple[dict, dict]:
     decrypted = ensure_vault()
     chat = resolve(args.chat, decrypted)
     start_ts, end_ts = window(args.since, args.until, args.hours)
-    rows = vc.collect_history(decrypted, chat, start_ts, end_ts, args.limit, 0, args.type,
-                              args.media and not READER_MODE)
+    rows = _collect_chat_rows(
+        decrypted, chat, start_ts, end_ts, args.limit, 0, args.type,
+        args.media and not READER_MODE,
+    )
+    normalize_system(rows)
+    load_raw_contents(decrypted, rows)
     if args.doc_format == "markdown":
         body = vc.render_export_markdown(chat, rows, args.since, args.until)
         suffix = "md"
@@ -659,8 +1393,13 @@ def cmd_export(args) -> tuple[dict, dict]:
         DEFAULT_EXPORTS / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{vc.safe_name(chat['display_name'])}.{suffix}")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
+    placeholders = sum(1 for m in rows if si.is_unparsed_placeholder(m))
+    meta = {"truncated_by_limit": len(rows) >= args.limit}
+    if placeholders:
+        meta["unresolved_placeholders"] = placeholders
+        meta["hint"] = "仍有 appmsg 未解析；若比例高，检查 parse_appmsg 是否覆盖该子类型"
     return {"chat": chat["display_name"], "count": len(rows), "path": str(out),
-            "bytes": out.stat().st_size}, {"truncated_by_limit": len(rows) >= args.limit}
+            "bytes": out.stat().st_size}, meta
 
 
 def cmd_pull(args) -> tuple[dict, dict]:
@@ -868,7 +1607,7 @@ def cmd_key(args) -> tuple[dict, dict]:
             raise WxError("BAD_ARGUMENT",
                           "抓 key 需要人工扫码登录副本，不能自动执行",
                           ["确认微信已退出后重试并加 --yes",
-                           "流程：killall WeChat → bash 工具/微信本地库/prepare-copy.sh → wx key --capture --yes",
+                           "流程：killall WeChat → 准备副本 → wx key --capture --yes",
                            "看到副本窗口后扫码登录，并在登录后点开朋友圈与收藏"])
         copy = Path("~/Desktop/WeChat.app").expanduser()
         steps = []
@@ -949,8 +1688,9 @@ def cmd_serve(args) -> tuple[dict, dict]:
         ip = wx_serve.tailscale_ipv4() or "127.0.0.1"
         return {
             "service": result,
+            "token_available": True,
             "client_env": f'export WX_REMOTE=http://{ip}:{args.port}\nexport WX_TOKEN={token}',
-            "hint": "handed to launchd; re-run --install-service to change options",
+            "hint": "服务已交给 launchd；改端口/策略后重跑 --install-service 即可",
         }, {}
 
     if created:
@@ -1032,15 +1772,16 @@ def cmd_describe(args) -> tuple[dict, dict]:
                        "6": "DEPENDENCY_MISSING", "1": "INTERNAL"},
         "error_codes": ["BAD_ARGUMENT", "CHAT_NOT_FOUND", "CHAT_AMBIGUOUS", "VAULT_MISSING",
                         "KEY_MISSING", "DEPENDENCY_MISSING", "NO_RESULT", "INTERNAL"],
-        "message_types": sorted(vc.MESSAGE_TYPE_FILTERS),
+        "message_types": ALL_MESSAGE_TYPES,
         "time_format": ["YYYY-MM-DD", "YYYY-MM-DD HH:MM", "YYYY-MM-DD HH:MM:SS"],
         "commands": COMMANDS,
         "recommended_flow": [
             "wx doctor",
-            "wx find <关键词>        # 拿 username，别直接用中文名",
-            "wx history <username> --since 2026-11-01 --limit 100",
-            "wx stats <username>",
-            "wx pull --hours 24",
+            "wx index --build         # 首次建 FTS5 索引，之后全库检索亚秒级",
+            "wx find <关键词>          # 拿 username；可加 --groups-only --sort messages",
+            "wx search <词> --and <词> --group-by chat --brief",
+            "wx context <username> --around-time '2026-11-01 10:00' --before 15 --after 25",
+            "wx history <username> --since 2026-11-01 --from-start --limit 100",
         ],
         "guardrails": [
             "vault 是快照；meta.vault_age_minutes > 30 时先 wx refresh",
@@ -1061,25 +1802,35 @@ def cmd_describe(args) -> tuple[dict, dict]:
 # ---------------------------------------------------------------- 命令清单（describe 用）
 
 COMMANDS = [
-    {"name": "doctor", "summary": "自检：vault、密钥、分片、新鲜度",
-     "args": [], "returns": "vault_ok, decrypted_at, vault_age_minutes, keys, databases"},
+    {"name": "doctor", "summary": "自检：vault、密钥、分片、新鲜度、搜索索引",
+     "args": [], "returns": "vault_ok, decrypted_at, vault_age_minutes, keys, databases, search_index"},
     {"name": "key", "summary": "校验密钥有效性；--capture 走抓取流程（需人工扫码）",
      "args": ["--capture", "--yes", "--duration"],
      "returns": "total, usable, unusable[], source_missing[] | captured, steps[]"},
-    {"name": "refresh", "summary": "增量/全量解密（会写 vault）",
-     "args": ["--full"], "returns": "mode, decrypted_at, tail"},
+    {"name": "refresh", "summary": "增量/全量解密（会写 vault；若已有索引自动增量同步）",
+     "args": ["--full"], "returns": "mode, decrypted_at, tail, index?"},
+    {"name": "index", "summary": "本地 FTS5 搜索索引状态查看 / 增量构建 / 全量重建",
+     "args": ["--status", "--build", "--rebuild"],
+     "returns": "exists, synced, indexed_messages, stale_shards, size_mb | mode, added_messages, took_ms"},
     {"name": "chats", "summary": "最近会话列表（等价 sessions/unread）",
      "args": ["--unread", "--limit", "--hours", "--since", "--until"],
      "returns": "chats[{chat,username,is_group,unread,last_message,msg_type,sender,time,timestamp}]"},
-    {"name": "find", "summary": "按关键词找会话，返回候选与 username（消歧用）",
-     "args": ["<query>", "--limit"], "returns": "candidates[{display_name,username,is_group,remark}], ambiguous"},
-    {"name": "history", "summary": "单会话消息，按时间窗/类型过滤",
-     "args": ["<chat>", "--since", "--until", "--hours", "--type", "--limit", "--offset", "--media"],
-     "returns": "messages[{db,table,local_id,type,sender,timestamp,time,content}]"},
-    {"name": "search", "summary": "关键词检索，自动按时间切片避免漏检",
-     "args": ["<keyword>", "--chat(可重复)", "--type", "--since", "--until", "--hours",
-              "--limit", "--slice-days", "--per-slice", "--max-scan"],
-     "returns": "messages[]（含 chat/chat_username）, total_matched, partial"},
+    {"name": "find", "summary": "按关键词/类型找会话并支持按消息量或活跃度排序",
+     "args": ["[query]", "--groups-only", "--contacts-only", "--sort name|messages|recent", "--limit"],
+     "returns": "candidates[{display_name,username,is_group,remark,msg_count?,last_time?}], ambiguous"},
+    {"name": "history", "summary": "单会话消息，按时间窗/类型/发送者过滤，支持正向分页",
+     "args": ["<chat>", "--since", "--until", "--hours", "--type", "--sender", "--from-start",
+              "--order asc|desc", "--limit", "--offset", "--media", "--brief", "--fields"],
+     "returns": "messages[{db,table,local_id,type,sender,timestamp,time,content,url?}]"},
+    {"name": "context", "summary": "按消息 ID 或时间戳展开前后 N 条上下文",
+     "args": ["<chat>", "--around-id", "--db", "--around-time", "--before", "--after", "--brief", "--fields"],
+     "returns": "anchor, anchor_index, messages[]（含 anchor: true 标记）"},
+    {"name": "search", "summary": "全文检索：自动走 FTS5 索引（亚秒级），支持多词/正则/发送者/按群聚合/上下文",
+     "args": ["[keyword]", "--chat(可重复)", "--type", "--sender", "--and(可重复)", "--any(可重复)",
+              "--not(可重复)", "--regex", "--since", "--until", "--hours", "--group-by chat",
+              "--context N", "--limit", "--slice-days", "--per-slice", "--max-scan",
+              "--no-index", "--brief", "--fields"],
+     "returns": "messages[]（或 groups[]）, total_matched, partial"},
     {"name": "stats", "summary": "会话统计：总量/类型/发言排行/24 小时分布",
      "args": ["<chat>", "--since", "--until", "--hours"],
      "returns": "total, type_breakdown, top_senders, hourly"},
@@ -1149,6 +1900,11 @@ def build_parser() -> Parser:
     sp = add("refresh", cmd_refresh)
     sp.add_argument("--full", action="store_true", help="全量解密（默认增量）")
 
+    sp = add("index", cmd_index)
+    sp.add_argument("--status", action="store_true", help="查看本地搜索索引状态（默认）")
+    sp.add_argument("--build", action="store_true", help="增量构建/更新 FTS5 搜索索引")
+    sp.add_argument("--rebuild", action="store_true", help="强制全量重建 FTS5 搜索索引")
+
     sp = add("chats", cmd_chats)
     sp.add_argument("--unread", action="store_true")
     sp.add_argument("--limit", type=int, default=30)
@@ -1157,7 +1913,11 @@ def build_parser() -> Parser:
     sp.add_argument("--until")
 
     sp = add("find", cmd_find)
-    sp.add_argument("query")
+    sp.add_argument("query", nargs="?", default="", help="关键词（可省略，配合 --groups-only / --sort 列出候选）")
+    sp.add_argument("--groups-only", action="store_true", help="只列群聊")
+    sp.add_argument("--contacts-only", action="store_true", help="只列联系人（排除群与公众号）")
+    sp.add_argument("--sort", choices=["name", "messages", "recent"], default="name",
+                    help="排序：name（默认）| messages（按消息总量）| recent（按最近活跃）")
     sp.add_argument("--limit", type=int, default=20)
 
     sp = add("history", cmd_history)
@@ -1165,22 +1925,47 @@ def build_parser() -> Parser:
     sp.add_argument("--since")
     sp.add_argument("--until")
     sp.add_argument("--hours", type=int)
-    sp.add_argument("--type", choices=sorted(vc.MESSAGE_TYPE_FILTERS))
+    sp.add_argument("--type", choices=ALL_MESSAGE_TYPES)
+    sp.add_argument("--sender", help="按发送者显示名/备注/昵称/username 过滤")
+    sp.add_argument("--from-start", action="store_true", help="从 --since 正向截取前 limit 条（默认从末尾倒取）")
+    sp.add_argument("--order", choices=["asc", "desc"], default="desc", help="截取方向：asc 等价 --from-start")
     sp.add_argument("--limit", type=int, default=50)
     sp.add_argument("--offset", type=int, default=0)
     sp.add_argument("--media", action="store_true", help="附带本地文件路径提示")
+    sp.add_argument("--brief", action="store_true", help="精简字段（time/chat/sender/type/content/url）")
+    sp.add_argument("--fields", help="自定义逗号分隔返回字段")
+
+    sp = add("context", cmd_context)
+    sp.add_argument("chat")
+    sp.add_argument("--around-id", type=int, help="锚点消息 local_id")
+    sp.add_argument("--db", help="锚点所在分片名（如 message_1.db，多片重 ID 时消歧）")
+    sp.add_argument("--around-time", help="锚点时间（YYYY-MM-DD HH:MM[:SS]）")
+    sp.add_argument("--before", type=int, default=15, help="锚点之前条数，默认 15")
+    sp.add_argument("--after", type=int, default=25, help="锚点之后条数，默认 25")
+    sp.add_argument("--brief", action="store_true", help="精简字段")
+    sp.add_argument("--fields", help="自定义逗号分隔返回字段")
 
     sp = add("search", cmd_search)
-    sp.add_argument("keyword")
+    sp.add_argument("keyword", nargs="?", default="", help="主关键词（可省略，配合 --and/--any/--regex/--sender）")
     sp.add_argument("--chat", action="append", help="限定会话，可重复")
-    sp.add_argument("--type", choices=sorted(vc.MESSAGE_TYPE_FILTERS))
+    sp.add_argument("--type", choices=ALL_MESSAGE_TYPES)
+    sp.add_argument("--sender", help="按发送者显示名/备注/昵称/username 过滤")
+    sp.add_argument("--and", dest="and_terms", action="append", help="额外必中关键词，可重复")
+    sp.add_argument("--any", dest="any_terms", action="append", help="任一命中即可的关键词组，可重复")
+    sp.add_argument("--not", dest="not_terms", action="append", help="排除关键词，可重复")
+    sp.add_argument("--regex", help="Python 正则表达式（忽略大小写）")
     sp.add_argument("--since")
     sp.add_argument("--until")
     sp.add_argument("--hours", type=int)
+    sp.add_argument("--group-by", choices=["chat"], help="按会话聚合命中统计（不吐全量正文）")
+    sp.add_argument("--context", type=int, default=0, help="给每条命中附带前后 N 条上下文（上限 20）")
     sp.add_argument("--limit", type=int, default=50)
-    sp.add_argument("--slice-days", type=int, default=7, help="切片天数，默认 7")
-    sp.add_argument("--per-slice", type=int, default=5000, help="每个切片每会话候选上限")
-    sp.add_argument("--max-scan", type=int, default=300000, help="全库检索扫描上限（触发则 partial=true）")
+    sp.add_argument("--slice-days", type=int, default=7, help="无索引直扫时的切片天数，默认 7")
+    sp.add_argument("--per-slice", type=int, default=None, help="无索引直扫时每切片每会话上限（触发会标记 partial=true）")
+    sp.add_argument("--max-scan", type=int, default=300000, help="无索引直扫扫描上限（触发则 partial=true）")
+    sp.add_argument("--no-index", action="store_true", help="跳过 FTS5 索引，强制直扫原始分片")
+    sp.add_argument("--brief", action="store_true", help="精简字段（time/chat/sender/type/content/url）")
+    sp.add_argument("--fields", help="自定义逗号分隔返回字段")
 
     sp = add("stats", cmd_stats)
     sp.add_argument("chat")
@@ -1196,7 +1981,7 @@ def build_parser() -> Parser:
     sp.add_argument("--since")
     sp.add_argument("--until")
     sp.add_argument("--hours", type=int)
-    sp.add_argument("--type", choices=sorted(vc.MESSAGE_TYPE_FILTERS))
+    sp.add_argument("--type", choices=ALL_MESSAGE_TYPES)
     sp.add_argument("--limit", type=int, default=5000)
     sp.add_argument("--media", action="store_true")
     sp.add_argument("--inline", action="store_true",
@@ -1310,10 +2095,15 @@ def execute(argv: list[str]) -> tuple[int, dict, str]:
     except KeyboardInterrupt:
         return 130, {"ok": False, "command": command,
                      "error": {"code": "INTERRUPTED", "message": "用户中断"}}, "json"
-    except SystemExit as exc:  # argparse --help / --version
+    except SystemExit as exc:  # argparse --help/--version 或子命令里的 SystemExit
         code = exc.code if isinstance(exc.code, int) else 0
-        return code, {"ok": code == 0, "command": command,
-                      "data": {"note": "help/version 只在本地终端输出"}}, "json"
+        if code == 0:
+            return 0, {"ok": True, "command": command, "_silent": True,
+                       "data": {"note": "help/version 只在本地终端输出"}}, "json"
+        return code, {"ok": False, "command": command,
+                      "error": {"code": "INTERNAL", "message": str(exc.code),
+                                "hints": ["子命令以 SystemExit 退出，常见于依赖脚本找不到路径"]},
+                      "meta": base_meta(started)}, "json"
     except Exception as exc:  # noqa: BLE001
         return 1, {"ok": False, "command": command,
                    "error": {"code": "INTERNAL", "message": str(exc),
@@ -1353,6 +2143,8 @@ def split_transport(argv: list[str]) -> tuple[str, str, list[str]]:
 
 
 def print_envelope(envelope: dict, fmt: str, compact: bool) -> None:
+    if envelope.get("_silent"):
+        return
     stream = sys.stdout if envelope.get("ok") else sys.stderr
     if fmt == "text" and envelope.get("ok"):
         print(render_text(envelope["command"], envelope["data"]))

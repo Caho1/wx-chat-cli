@@ -85,7 +85,9 @@ subject to the policy table below. That is intentional: one contract, two transp
 | Command | Local | Remote (default) | Remote + `--allow-write` |
 | --- | --- | --- | --- |
 | `doctor` / `describe` / `security` / `key`* | ✅ | ✅ | ✅ |
-| `chats` / `find` / `history` / `search` / `stats` / `pull` | ✅ | ✅ | ✅ |
+| `chats` / `find` / `history` / `context` / `search` / `stats` / `pull` | ✅ | ✅ | ✅ |
+| `index` (status) | ✅ | ✅ | ✅ |
+| `index --build` / `--rebuild` | ✅ | ❌ `WRITE_FORBIDDEN` | ❌ `READER_FORBIDDEN` |
 | `calls` / `moments` / `favorites` / `scan` | ✅ | ✅ | ✅ |
 | `export --inline` | ✅ | ✅ | ✅ |
 | `export` (to file) | ✅ | ❌ `WRITE_FORBIDDEN` | ✅ |
@@ -96,9 +98,10 @@ subject to the policy table below. That is intentional: one contract, two transp
 \* `wx key` is allowed remotely but reads nothing sensitive inside the sandbox — it reports
 `usable/unusable` from the decrypted side only when the key file is readable locally.
 
-Arguments are clamped server-side: `--limit`, `--limit-per-chat`, `--per-slice`, `--max-scan`
-are capped at `--max-limit` (default 2000). `--yes`, `--force`, `--capture` are refused with
-`CONFIRM_REQUIRED` rather than silently stripped, so an agent cannot believe it succeeded.
+Arguments are clamped server-side: `--limit`, `--limit-per-chat`, `--before`, `--after`,
+`--context`, and `--duration-minute` are capped at `--max-limit` (default 2000); `--per-slice` and
+`--max-scan` are capped at `max(--max-limit, 300000)`. `--yes`, `--force`, `--capture` are refused
+with `CONFIRM_REQUIRED` rather than silently stripped, so an agent cannot believe it succeeded.
 
 ## Operations
 

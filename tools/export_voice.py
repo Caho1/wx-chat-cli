@@ -47,12 +47,20 @@ def safe_name(text: str) -> str:
     return text[:60] or "unknown"
 
 
-def parse_day(value: str | None) -> int | None:
+def parse_day(value: str | None, *, end_of_day: bool = False) -> int | None:
+    """解析时间。只给日期且 end_of_day=True 时补到 23:59:59。
+
+    早先版本对 --until 也按当天 00:00 处理，导致 --since X --until X 取到空区间
+    （同一天一条都导不出），与 wx 其他子命令的语义不一致。
+    """
     if not value:
         return None
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
-            return int(dt.datetime.strptime(value, fmt).timestamp())
+            parsed = dt.datetime.strptime(value, fmt)
+            if fmt == "%Y-%m-%d" and end_of_day:
+                parsed = parsed.replace(hour=23, minute=59, second=59)
+            return int(parsed.timestamp())
         except ValueError:
             continue
     raise SystemExit(f"无法解析时间：{value}")
@@ -223,7 +231,7 @@ def main() -> None:
 
     config = vc.load_config()
     decrypted_dir = Path(config["decrypted_dir"]).expanduser()
-    start_ts, end_ts = parse_day(args.since), parse_day(args.until)
+    start_ts, end_ts = parse_day(args.since), parse_day(args.until, end_of_day=True)
     out_root = Path(args.out).expanduser()
     contacts, _ = vc.load_contacts(decrypted_dir)
 

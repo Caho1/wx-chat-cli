@@ -39,11 +39,12 @@ SERVICE_LOG_DIR = Path("~/Library/Logs").expanduser()
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 MAX_BODY = 1 << 20          # 1 MB 请求体
 MAX_RESPONSE = 16 << 20     # 16 MB 响应
-LIMIT_KEYS = {"--limit", "--limit-per-chat", "--per-slice", "--max-scan", "--duration-minute"}
+LIMIT_KEYS = {"--limit", "--limit-per-chat", "--duration-minute", "--before", "--after", "--context"}
+SCAN_LIMIT_KEYS = {"--per-slice", "--max-scan"}
 
-READ_ONLY = {"doctor", "describe", "chats", "find", "history", "search", "stats",
+READ_ONLY = {"doctor", "describe", "chats", "find", "history", "context", "search", "stats",
              "pull", "calls", "moments", "favorites", "scan", "key", "security"}
-WRITE = {"refresh", "export", "digest", "voice"}
+WRITE = {"refresh", "index", "export", "digest", "voice"}
 
 
 def ensure_token() -> tuple[str, bool]:
@@ -294,7 +295,8 @@ class Handler(BaseHTTPRequestHandler):
 
         command = next((a for a in argv if not a.startswith("-")), "argv")
         inline_export = command == "export" and "--inline" in argv
-        if command not in READ_ONLY and not inline_export and not getattr(self.server, "allow_write", False):
+        readonly_index = command == "index" and "--build" not in argv and "--rebuild" not in argv
+        if command not in READ_ONLY and not inline_export and not readonly_index and not getattr(self.server, "allow_write", False):
             self._deny("WRITE_FORBIDDEN",
                        f"服务端为只读模式，不允许 {command}",
                        ["只读模式允许 wx export --inline（不写文件）",
@@ -374,6 +376,16 @@ class Handler(BaseHTTPRequestHandler):
             if a in LIMIT_KEYS and i + 1 < len(argv):
                 try:
                     value = min(int(argv[i + 1]), cap)
+                except ValueError:
+                    out.append(a)
+                    i += 1
+                    continue
+                out.extend([a, str(value)])
+                i += 2
+                continue
+            if a in SCAN_LIMIT_KEYS and i + 1 < len(argv):
+                try:
+                    value = min(int(argv[i + 1]), max(cap, 300000))
                 except ValueError:
                     out.append(a)
                     i += 1

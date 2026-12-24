@@ -25,8 +25,9 @@ Most WeChat export tools are interactive scripts. Agents need:
 | Parseable output | Single envelope `{ok, command, data, meta}`; `meta` always carries `decrypted_at` + `vault_age_minutes` |
 | Branchable failures | `error.code` + matching process exit code (`2/3/4/5/6/9`) — never parse Chinese error strings |
 | No silent wrong answers | Ambiguous names return `CHAT_AMBIGUOUS` with candidates instead of picking the first fuzzy hit |
-| No silent data loss | `search` slices by time and reports `partial: true` when the scan cap is hit |
+| No silent data loss | `search` uses a local SQLite FTS5 trigram index (or falls back to sliced scan) and always reports `partial: true` with reasons if any scan cap is hit |
 | Self-discovery | `wx describe` returns a machine-readable manifest of every command |
+| Integrity checks | `wx doctor` verifies manifest misses, core DB/table presence, AppMsg parse quality, shard count, and FTS5 index freshness |
 | Remote access without trust | Read-only HTTP bridge; the serving process cannot read keys or encrypted DBs |
 
 ## Install
@@ -104,21 +105,24 @@ If `extract_keys.py` reports *0 PBKDF2 calls*, the hook never installed: on newe
 Also note `frida` ≥ 18 removed `Module.getGlobalExportByName`; pin `frida<18` if you rely on it.
 See [docs/BACKEND.md](docs/BACKEND.md) for details.
 
-## Commands (19)
+## Commands (21)
 
 ```bash
-wx doctor                     # self-check: vault, keys, shards, freshness
+wx doctor                     # self-check: vault, keys, shards, integrity, FTS5 index
 wx describe [--verify]        # machine-readable capability manifest
 wx key                        # validate stored keys (usable / stale / missing source)
 wx security                   # audit the decryption-isolation guarantee
-wx refresh [--full]           # LOCAL ONLY — decrypt incrementally / fully
+wx refresh [--full]           # LOCAL ONLY — decrypt incrementally / fully (auto-syncs FTS5 index)
+wx index [--build | --rebuild]  # inspect / build / rebuild local SQLite FTS5 search index
 
 wx chats [--unread] [--limit N]
-wx find <query>               # name → username, with candidates (never guesses)
-wx history <chat> [--since --until --hours --type --limit --offset --media]
-wx search <keyword> [--chat ...] [--type --since --until --slice-days]
+wx find [query] [--groups-only | --contacts-only] [--sort name|messages|recent] [--limit N]
+wx history <chat> [--since --until --hours --from-start --order asc|desc --sender --type --limit --offset --media --brief --fields]
+wx context <chat> (--around-id ID [--db SHARD] | --around-time T) [--before 15 --after 25 --brief --fields]
+wx search [keyword] [--chat ...] [--sender X] [--and K] [--any K] [--not K] [--regex P] [--type T]
+          [--since --until --hours] [--group-by chat] [--context N] [--limit N] [--no-index] [--brief --fields]
 wx stats <chat> [--since --until --hours]
-wx export <chat> [--doc-format markdown|txt] [--out] [--inline] [--limit]
+wx export <chat> [--doc-format markdown|txt] [--out] [--inline] [--type] [--limit]
 wx pull [--hours 24 | --since --until] [--limit-per-chat] [--save]
 
 wx calls <chat> [--since --duration-min N]     # duration / outcome / initiator
@@ -127,7 +131,7 @@ wx moments --name <person> | --username <id>
 wx favorites [--type text|image|article|card|video] [--query]
 wx scan --type <type> [--by year|month|day]  |  wx scan --find-tables <word>
 
-wx serve [--port N] [--allow-write] [--token-show] [--no-sandbox]   # Tailscale bridge
+wx serve [--port N] [--allow-write] [--token-show] [--install-service] [--no-sandbox]   # Tailscale bridge
 ```
 
 ## Output contract
@@ -234,13 +238,19 @@ These wrap the same backend and are also reachable through `wx`:
 | `tools/call_log.py` | call records: time / duration / outcome / initiator (`wx calls`) |
 | `tools/scan_types.py` | one message type across all chats **plus total volume** — proves "missing data" vs "never recorded" (`wx scan`) |
 | `tools/export_voice.py` | SILK → MP3/WAV + `manifest.jsonl` for external ASR (`wx voice`) |
+| `tools/asr_voice.py` | local speech-to-text over exported voice manifests via `whisper.cpp` |
 
 ## Known behaviours worth knowing
 
 - **Snapshot, not a stream.** WeChat writes to WAL; the vault only reflects checkpointed pages.
   Expect minutes of lag, and check `meta.vault_age_minutes`.
-- **`search` needs a time window** for correctness. It slices by `--slice-days` (default 7) and
-  reports `partial: true` at the scan cap.
+- **`search` uses local FTS5 when built** (`wx index --build`), dropping full-vault queries from
+  tens of seconds to ~200 ms, and supports read-only `fts5+delta` scanning in sandboxed remote mode.
+  Without an index (or with `--no-index`), it falls back to direct scanning and strictly reports
+  `partial: true` with `truncated_reasons` whenever a scan cap is hit.
+- **AppMsg sub-types.** Beyond `link` (all `local_type=49`), `--type` supports `url`, `file`,
+  `quote`, `chat_record`, `miniapp`, `finder`, and `pat`, with HTML-entity decoding and URL /
+  `<refermsg>` extraction.
 - **`--media` needs the encrypted container**, so it is downgraded on the sandboxed server
   (`meta.media_hints_disabled`).
 - **`Name2Id` rowids are per-shard.** Never join sender ids across shards — `wx calls` builds the
