@@ -1041,8 +1041,25 @@ def install_tunnel_service(*, mode: str | None = None, protocol: str | None = No
                 break
             time.sleep(0.5)
 
+    # 校验 127.0.0.1:<port> 确实是新版强制 E2EE 服务（防止旧进程占端口被静默忽略）
+    local_e2ee_ready = False
+    local_health_note = ""
+    import urllib.request
+    for _ in range(10):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{target_port}/v1/health", timeout=2) as r:
+                h = json.loads(r.read().decode("utf-8"))
+                if (h.get("data") or {}).get("e2ee_required") is True:
+                    local_e2ee_ready = True
+                    break
+                local_health_note = "端口返回了非强制 E2EE 响应，请检查是否有旧版 wx serve 占着该端口"
+        except Exception as exc:
+            local_health_note = str(exc)
+        time.sleep(0.5)
+
     res: dict = {
         "serve": serve_res,
+        "local_e2ee_ready": local_e2ee_ready,
         "tunnel": {
             "installed": TUNNEL_PLIST.exists(),
             "loaded": proc.returncode == 0,
@@ -1056,6 +1073,11 @@ def install_tunnel_service(*, mode: str | None = None, protocol: str | None = No
         "public_url": public_url or None,
         "e2ee_active_keys": ks.active_count(),
     }
+    if not local_e2ee_ready:
+        res["warning"] = (
+            f"127.0.0.1:{target_port} 尚未确认进入强制 E2EE 状态（{local_health_note}）；"
+            f"请跑 lsof -nP -iTCP:{target_port} -sTCP:LISTEN 检查是否有旧服务占端口"
+        )
     if created_key:
         res["generated_default_key"] = created_key
         if public_url:
