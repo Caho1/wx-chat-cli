@@ -490,3 +490,156 @@ def test_doctor_describe_help_and_serve(synthetic_vault):
     assert clamped[clamped.index("--limit") + 1] == "2000"
     assert clamped[clamped.index("--before") + 1] == "2000"
     assert clamped[clamped.index("--max-scan") + 1] == "300000"
+
+
+# ── E2EE: RFC 8439 vector, cross-backend interop, replay, hot-reload, HTTP ──
+
+def test_e2ee_rfc8439_vector_and_interop(tmp_path: Path):
+    import wx_e2ee
+    import wxc
+
+    # RFC 8439 Section 2.8.2 official AEAD test vector
+    key = bytes.fromhex(
+        "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+    )
+    nonce = bytes.fromhex("070000004041424344454647")
+    aad = bytes.fromhex("50515253c0c1c2c3c4c5c6c7")
+    pt = (
+        b"Ladies and Gentlemen of the class of '99: "
+        b"If I could offer you only one tip for the future, sunscreen would be it."
+    )
+    expected_ct = bytes.fromhex(
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+        "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+        "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+        "3ff4def08e4b7a9de576d26586cec64b6116"
+    )
+    expected_tag = bytes.fromhex("1ae10b594f09e26a7e902ecbd0600691")
+
+    # Verify pure-python implementation matches RFC 8439 byte-for-byte
+    out = wx_e2ee.py_aead_encrypt(key, nonce, pt, aad)
+    assert out == expected_ct + expected_tag
+    assert wx_e2ee.py_aead_decrypt(key, nonce, out, aad) == pt
+
+    # Verify active backend (pycryptodome / cryptography / pure-python) matches identically
+    out_active = wx_e2ee.aead_encrypt(key, nonce, pt, aad)
+    assert out_active == expected_ct + expected_tag
+    assert wx_e2ee.aead_decrypt(key, nonce, out_active, aad) == pt
+
+    # Cross-interop: wxc._seal_request -> wx_e2ee.open_request -> wx_e2ee.seal_response -> wxc._open_response
+    ks = wx_e2ee.KeyStore(tmp_path / "e2ee-keys.json")
+    key_str, meta = ks.create_key("laptop-01")
+    assert (tmp_path / "e2ee-keys.json").stat().st_mode & 0o777 == 0o600
+    assert "secret" not in meta
+    assert all("secret" not in k for k in ks.list_keys())
+
+    kid, psk = wxc._parse_key(key_str)
+    req_env, salt, req_id = wxc._seal_request(kid, psk, ["search", "秘密关键词"])
+    # Outer wire envelope must NOT contain plaintext keywords or command names
+    wire_str = json.dumps(req_env, ensure_ascii=False)
+    assert "秘密关键词" not in wire_str and "search" not in wire_str
+
+    opened_req, srv_salt, srv_rid, srv_kid = wx_e2ee.open_request(req_env, psk)
+    assert opened_req == {"argv": ["search", "秘密关键词"]}
+    assert srv_salt == salt and srv_rid == req_id and srv_kid == kid
+
+    # Tampering 1 byte in ct or ts must fail authentication
+    bad_ts = dict(req_env, ts=req_env["ts"] + 1)
+    with pytest.raises(wx_e2ee.E2EEError):
+        wx_e2ee.open_request(bad_ts, psk)
+    raw_ct = bytearray(wx_e2ee.b64u_decode(req_env["ct"]))
+    raw_ct[0] ^= 0x01
+    bad_ct = dict(req_env, ct=wx_e2ee.b64u_encode(bytes(raw_ct)))
+    with pytest.raises(wx_e2ee.E2EEError):
+        wx_e2ee.open_request(bad_ct, psk)
+
+    # Response sealing & opening
+    resp_env = wx_e2ee.seal_response(kid, psk, srv_salt, srv_rid, {"exit_code": 0, "payload": {"ok": True, "msg": "私密回复"}})
+    assert "私密回复" not in json.dumps(resp_env, ensure_ascii=False)
+    opened_resp = wxc._open_response(resp_env, kid, psk, salt, req_id)
+    assert opened_resp["payload"]["msg"] == "私密回复"
+
+    # Anti-replay & hot-reload revocation
+    rc = wx_e2ee.ReplayCache(ttl=60)
+    assert rc.check_and_record(kid, req_id) is True
+    assert rc.check_and_record(kid, req_id) is False
+    assert ks.revoke_key("laptop-01") is True
+    assert ks.get_active_key("laptop-01") is None
+
+
+def test_e2ee_http_server_and_wxc_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    import wx_e2ee
+    import wxc
+
+    ks = wx_e2ee.KeyStore(tmp_path / "e2ee-keys.json")
+    key_str, _ = ks.create_key("ci-agent")
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), wx_serve.Handler)
+    httpd.daemon_threads = True
+    httpd.token = "legacy-token-should-be-blocked"
+    httpd.allow_write = False
+    httpd.max_limit = 2000
+    httpd.max_workers = 2
+    httpd.timeout = 30
+    httpd.require_e2ee = True
+    httpd.keystore = ks
+    httpd.replay = wx_e2ee.ReplayCache()
+    httpd.slots = threading.BoundedSemaphore(2)
+    port = httpd.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+
+    # Mock subprocess execution so the HTTP test stays fast and hermetic
+    monkeypatch.setattr(
+        wx_serve.Handler, "_run_subprocess",
+        lambda self, argv, started: (0, {"ok": True, "command": argv[0], "data": {"echo": argv}}),
+    )
+
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1) Plaintext /v1/exec MUST be rejected with 403 E2EE_REQUIRED and Connection: close
+        #    (regression test for HTTP/1.1 keep-alive proxies like cloudflared)
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/v1/exec", json.dumps({"argv": ["doctor"]}).encode(),
+                     {"Content-Type": "application/json", "Authorization": "Bearer legacy-token-should-be-blocked"})
+        resp = conn.getresponse()
+        assert resp.status == 403
+        assert resp.getheader("Connection", "").lower() == "close"
+        err_body = json.loads(resp.read().decode())
+        assert err_body["error"]["code"] == "E2EE_REQUIRED"
+        conn.close()
+
+        # 2) /v1/health exposes ONLY minimal protocol metadata
+        with urllib.request.urlopen(f"{base_url}/v1/health", timeout=5) as r:
+            health = json.loads(r.read().decode())
+        assert health["data"] == {"protocol": "e2ee-v1", "e2ee_required": True}
+
+        # 3) wxc over /v1/sealed succeeds end-to-end
+        code = wxc.main(["--remote", base_url, "--key", key_str, "search", "端到端测试"])
+        captured = capsys.readouterr()
+        assert code == 0
+        out = json.loads(captured.out)
+        assert out["ok"] is True and out["data"]["echo"] == ["search", "端到端测试"]
+
+        # 4) Write command is denied inside encrypted response (exit 9, WRITE_FORBIDDEN)
+        code_w = wxc.main(["--remote", base_url, "--key", key_str, "refresh"])
+        captured_w = capsys.readouterr()
+        assert code_w == 9
+        err_w = json.loads(captured_w.err)
+        assert err_w["error"]["code"] == "WRITE_FORBIDDEN"
+
+        # 5) Revoke key -> hot-reload rejects immediately with exit 8 (UNAUTHORIZED)
+        assert ks.revoke_key("ci-agent") is True
+        code_rev = wxc.main(["--remote", base_url, "--key", key_str, "doctor"])
+        captured_rev = capsys.readouterr()
+        assert code_rev == 8
+        err_rev = json.loads(captured_rev.err)
+        assert err_rev["error"]["code"] == "UNAUTHORIZED"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

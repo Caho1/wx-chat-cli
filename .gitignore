@@ -4,7 +4,9 @@
 *.db-wal
 *.db-shm
 keys*.json
+e2ee-keys*.json
 serve-token
+cloudflared-token
 serve-audit.log
 reader.sb
 manifest.jsonl

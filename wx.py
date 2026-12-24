@@ -77,7 +77,7 @@ except Exception as exc:  # pragma: no cover
     }, ensure_ascii=False, indent=2))
     raise SystemExit(6)
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 ALL_MESSAGE_TYPES = sorted(si.EXTENDED_TYPE_FILTERS)
 BRIEF_FIELDS = ("time", "chat", "sender", "type", "content", "url", "anchor")
 
@@ -1666,6 +1666,46 @@ def cmd_key(args) -> tuple[dict, dict]:
 def cmd_serve(args) -> tuple[dict, dict]:
     import wx_serve
 
+    if args.keygen:
+        ks = wx_serve.get_keystore()
+        try:
+            key_str, meta = ks.create_key(args.keygen, overwrite=args.rotate)
+        except ValueError as exc:
+            raise WxError("BAD_ARGUMENT", str(exc)) from None
+        except FileExistsError as exc:
+            raise WxError("BAD_ARGUMENT", str(exc),
+                          [f"如需覆盖轮换请加 --rotate：wx serve --keygen {args.keygen} --rotate",
+                           f"或先吊销：wx serve --revoke-key {args.keygen}"]) from None
+        return {
+            "key": key_str,
+            "meta": meta,
+            "keys_file": str(wx_serve.E2EE_KEYS_FILE),
+            "client_env": f"export WX_REMOTE=https://<your-wx-domain>\nexport WX_KEY={key_str}",
+            "note": "密钥只在此次创建时显示一次，请安全保存到目标设备；运行中的服务会自动热加载",
+        }, {}
+
+    if args.list_keys:
+        ks = wx_serve.get_keystore()
+        items = ks.list_keys()
+        return {
+            "keys_file": str(wx_serve.E2EE_KEYS_FILE),
+            "total": len(items),
+            "active": sum(1 for k in items if not k["revoked"]),
+            "keys": items,
+        }, {}
+
+    if args.revoke_key:
+        ks = wx_serve.get_keystore()
+        ok = ks.revoke_key(args.revoke_key)
+        if not ok:
+            raise WxError("NO_RESULT", f"找不到设备密钥：{args.revoke_key}",
+                          ["先运行 wx serve --list-keys 查看已有设备"])
+        return {
+            "revoked": args.revoke_key,
+            "keys_file": str(wx_serve.E2EE_KEYS_FILE),
+            "note": "已标记吊销；运行中的 wx serve 会在下次请求时自动热加载并立即拒绝该设备",
+        }, {}
+
     if args.token_show:
         token, _ = wx_serve.ensure_token()
         ip = wx_serve.tailscale_ipv4() or "127.0.0.1"
@@ -1684,8 +1724,17 @@ def cmd_serve(args) -> tuple[dict, dict]:
     if args.install_service:
         result = wx_serve.install_service(
             args.port, args.allow_write, args.max_limit, args.max_workers,
-            args.timeout, args.host, args.no_sandbox)
-        ip = wx_serve.tailscale_ipv4() or "127.0.0.1"
+            args.timeout, args.host, args.no_sandbox, require_e2ee=args.require_e2ee)
+        if args.require_e2ee:
+            ks = wx_serve.get_keystore()
+            out = {
+                "service": result,
+                "e2ee_required": True,
+                "e2ee_active_keys": ks.active_count(),
+                "hint": "已启用强制 E2EE；用 wx serve --keygen <device> 为每台客户端签发独立密钥",
+            }
+            return out, {}
+        ip = args.host or wx_serve.tailscale_ipv4() or "127.0.0.1"
         return {
             "service": result,
             "token_available": True,
@@ -1693,12 +1742,14 @@ def cmd_serve(args) -> tuple[dict, dict]:
             "hint": "服务已交给 launchd；改端口/策略后重跑 --install-service 即可",
         }, {}
 
-    if created:
+    if created and not args.require_e2ee and not args.tunnel:
         print(f"[wx] 首次启动，已生成访问 token（600）：{wx_serve.TOKEN_FILE}", file=sys.stderr)
-    # 前台阻塞运行；正常退出时不返回信封
     code = wx_serve.run_server(args.host, args.port, args.allow_write, args.max_limit,
                                token, args.max_workers, args.timeout,
-                               sandbox=not args.no_sandbox)
+                               sandbox=not args.no_sandbox,
+                               require_e2ee=args.require_e2ee,
+                               tunnel=args.tunnel,
+                               tunnel_protocol=args.tunnel_protocol)
     raise SystemExit(code)
 
 
@@ -1741,6 +1792,7 @@ def cmd_security(args) -> tuple[dict, dict]:
                    "why": "读能力必需"})
 
     for path, label in ((Path("~/.config/wechat-local-vault/serve-token").expanduser(), "token 文件 600"),
+                        (Path("~/.config/wechat-local-vault/e2ee-keys.json").expanduser(), "E2EE 密钥文件 600"),
                         (Path("~/.config/wechat-local-vault/serve-audit.log").expanduser(), "审计日志 600")):
         if not path.exists():
             checks.append({"check": label, "ok": True, "detail": "尚未创建", "why": "-"})
@@ -1858,10 +1910,11 @@ COMMANDS = [
     {"name": "scan", "summary": "跨会话扫某类消息 + 同期总量对照；或扫表名/列名",
      "args": ["--type", "--local-type", "--chat", "--by year|month|day", "--find-tables"],
      "returns": "periods[{period,matched,messages}], totals, top_chats"},
-    {"name": "serve", "summary": "通过 Tailscale 暴露 HTTP 接口给其他设备（只读默认）",
-     "args": ["--host", "--port", "--allow-write", "--max-limit", "--token-show",
-              "--install-service", "--uninstall-service", "--service-status"],
-     "returns": "listen, read_only, token_file, endpoints | service{installed,loaded,plist}"},
+    {"name": "serve", "summary": "通过 Cloudflare Tunnel 或 Tailscale 暴露接口给其他设备（支持端到端加密与沙箱隔离）",
+     "args": ["--host", "--port", "--require-e2ee", "--keygen", "--rotate", "--list-keys", "--revoke-key",
+              "--tunnel quick", "--tunnel-protocol http2|quic|auto", "--allow-write", "--max-limit",
+              "--token-show", "--install-service", "--uninstall-service", "--service-status"],
+     "returns": "listen, public_url, e2ee_required, endpoints | key, meta | service{installed,loaded,plist}"},
     {"name": "security", "summary": "审计解密隔离是否成立（沙箱逐项验证）",
      "args": ["--profile"], "returns": "checks[{check,ok,detail}], passed, total, verdict"},
     {"name": "describe", "summary": "机器可读的能力清单（Agent 自发现入口）",
@@ -2049,9 +2102,18 @@ def build_parser() -> Parser:
     sp = add("serve", cmd_serve)
     sp.add_argument("--host", help="绑定地址；默认自动用 Tailscale IPv4，取不到则 127.0.0.1")
     sp.add_argument("--port", type=int, default=8765)
-    sp.add_argument("--allow-write", action="store_true", help="允许 refresh/export/digest/voice")
+    sp.add_argument("--allow-write", action="store_true", help="允许 export 落盘 / digest / voice")
     sp.add_argument("--max-limit", type=int, default=2000, help="--limit 类参数的服务端上限")
-    sp.add_argument("--token-show", action="store_true", help="打印当前 token 后退出")
+    sp.add_argument("--require-e2ee", action="store_true",
+                    help="强制端到端加密（只开放 POST /v1/sealed，拒绝明文 /v1/exec 与 /v1/describe）")
+    sp.add_argument("--keygen", metavar="DEVICE", help="为指定设备生成独立 E2EE 密钥（wxk1.<kid>.<secret>）后退出")
+    sp.add_argument("--rotate", action="store_true", help="配合 --keygen 覆盖已有设备密钥")
+    sp.add_argument("--list-keys", action="store_true", help="列出已签发的 E2EE 设备密钥（不打印明文）")
+    sp.add_argument("--revoke-key", metavar="KID", help="立即吊销指定设备的 E2EE 密钥（热加载生效）")
+    sp.add_argument("--tunnel", choices=["quick"], help="启动 cloudflared 临时隧道（强制 127.0.0.1 + E2EE）")
+    sp.add_argument("--tunnel-protocol", choices=["http2", "quic", "auto"], default="http2",
+                    help="cloudflared 传输协议，默认 http2（对国内网络更稳）")
+    sp.add_argument("--token-show", action="store_true", help="打印当前明文 Bearer token 后退出")
     sp.add_argument("--max-workers", type=int, default=4, help="并发上限（子进程数）")
     sp.add_argument("--no-sandbox", action="store_true",
                     help="关闭 reader 沙箱（不推荐：会让服务进程可读密钥）")
@@ -2112,13 +2174,14 @@ def execute(argv: list[str]) -> tuple[int, dict, str]:
                    "meta": base_meta(started)}, "json"
 
 
-def split_transport(argv: list[str]) -> tuple[str, str, list[str]]:
-    """从 argv 里摘出 --remote / --token，其余原样保留。
+def split_transport(argv: list[str]) -> tuple[str, str, str, list[str]]:
+    """从 argv 里摘出 --remote / --key / --token，其余原样保留。
 
     `serve` 必须在本机运行：即使设置了 WX_REMOTE 也不能把自己转发给自己。
     """
     first = next((a for a in argv if not a.startswith("-")), "")
     remote = "" if first == "serve" else os.environ.get("WX_REMOTE", "").rstrip("/")
+    key_str = os.environ.get("WX_KEY", "") if remote else ""
     token = os.environ.get("WX_TOKEN", "") if remote else ""
     rest: list[str] = []
     i = 0
@@ -2130,6 +2193,12 @@ def split_transport(argv: list[str]) -> tuple[str, str, list[str]]:
         elif a.startswith("--remote="):
             remote = a.split("=", 1)[1].rstrip("/")
             i += 1
+        elif a == "--key" and i + 1 < len(argv):
+            key_str = argv[i + 1]
+            i += 2
+        elif a.startswith("--key="):
+            key_str = a.split("=", 1)[1]
+            i += 1
         elif a == "--token" and i + 1 < len(argv):
             token = argv[i + 1]
             i += 2
@@ -2139,7 +2208,7 @@ def split_transport(argv: list[str]) -> tuple[str, str, list[str]]:
         else:
             rest.append(a)
             i += 1
-    return remote, token, rest
+    return remote, key_str, token, rest
 
 
 def print_envelope(envelope: dict, fmt: str, compact: bool) -> None:
@@ -2158,20 +2227,25 @@ def print_envelope(envelope: dict, fmt: str, compact: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     started = time.time()
     argv = list(sys.argv[1:] if argv is None else argv)
-    remote, token, rest = split_transport(argv)
+    remote, key_str, token, rest = split_transport(argv)
     compact = "--compact" in rest
     rest = [a for a in rest if a != "--compact"]
 
     command = next((a for a in rest if not a.startswith("-")), "")
     if command == "serve":
-        rest = [a for a in rest if a not in ("--remote", "--token")]
+        rest = [a for a in rest if a not in ("--remote", "--token", "--key")]
         code, envelope, fmt = execute(rest)
         print_envelope(envelope, fmt, compact)
         return code
 
     if remote:
         import wxc
-        return wxc.main(["--remote", remote] + (["--token", token] if token else []) + rest)
+        fwd = ["--remote", remote]
+        if key_str:
+            fwd += ["--key", key_str]
+        elif token:
+            fwd += ["--token", token]
+        return wxc.main(fwd + rest)
 
     code, envelope, fmt = execute(rest)
     print_envelope(envelope, fmt, compact)

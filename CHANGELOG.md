@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.2.0
+
+End-to-end encryption (`e2ee-v1`) and Cloudflare Tunnel support.
+
+- **Application-layer E2EE (`wx_e2ee.py`, `POST /v1/sealed`)**:
+  - Per-device 256-bit keys (`WX_KEY=wxk1.<kid>.<secret>`) stored in `e2ee-keys.json` (mode `600`) with instant mtime hot-reload and per-device revocation (`wx serve --keygen <device>`, `--list-keys`, `--revoke-key <kid>`)
+  - Per-request 16B salt + HKDF-SHA256 direction-separated subkeys (`req` / `resp`) + RFC 8439 ChaCha20-Poly1305 AEAD with AAD binding (`kid`, `req_id`, `ts`), ±60s clock-skew check, and sliding-window replay cache
+  - `--require-e2ee` rejects plaintext `/v1/exec` and `/v1/describe` with `403 E2EE_REQUIRED` and reduces `/v1/health` to minimal protocol info so proxies/CDNs see zero plaintext or local paths
+- **Cloudflare Tunnel integration**:
+  - `wx serve --tunnel quick [--tunnel-protocol http2|quic|auto]` spawns `cloudflared` over `127.0.0.1` with mandatory E2EE for 30-second zero-domain trials
+  - `wxc.py` automatically sends `CF-Access-Client-Id` / `CF-Access-Client-Secret` when `WX_CF_CLIENT_ID`/`WX_CF_CLIENT_SECRET` (or `CF_ACCESS_*`) are set
+  - Single-file `wxc.py` stays zero-dependency (uses `cryptography` → `pycryptodome` → embedded pure-Python RFC 8439 ChaCha20-Poly1305)
+  - Added [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) covering Quick Tunnel, Named Tunnel + launchd, Cloudflare Access edge gating, and the `e2ee-v1` wire spec
+- **Security audit & tests**: `wx security` now verifies `e2ee-keys.json` permissions (`0o600`); added RFC 8439 test vector, cross-backend interop, tamper/replay, hot-reload revocation, and live HTTP roundtrip tests
+
 ## 1.1.0
 
 Search engine, context navigation, data integrity checks, and local ASR tooling.

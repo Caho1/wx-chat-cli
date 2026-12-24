@@ -1,8 +1,9 @@
 # wx-chat-cli
 
 An **agent-first CLI** over your locally decrypted WeChat (macOS) vault: one command, one JSON
-envelope, predictable exit codes — plus an optional Tailscale HTTP bridge with a kernel-level
-sandbox that makes **remote decryption physically impossible**.
+envelope, predictable exit codes — plus a **Cloudflare Tunnel + end-to-end encrypted (`e2ee-v1`)**
+or Tailscale HTTP bridge with a kernel-level sandbox that makes **remote decryption physically
+impossible**.
 
 > Reads **your own** data on **your own** machine. No upload, no third-party API, no telemetry.
 >
@@ -28,7 +29,7 @@ Most WeChat export tools are interactive scripts. Agents need:
 | No silent data loss | `search` uses a local SQLite FTS5 trigram index (or falls back to sliced scan) and always reports `partial: true` with reasons if any scan cap is hit |
 | Self-discovery | `wx describe` returns a machine-readable manifest of every command |
 | Integrity checks | `wx doctor` verifies manifest misses, core DB/table presence, AppMsg parse quality, shard count, and FTS5 index freshness |
-| Remote access without trust | Read-only HTTP bridge; the serving process cannot read keys or encrypted DBs |
+| Remote access without trust | Read-only HTTP bridge with application-layer E2EE (`ChaCha20-Poly1305`) over Cloudflare Tunnel or Tailscale; Cloudflare sees zero plaintext and the serving process cannot read keys or encrypted DBs |
 
 ## Install
 
@@ -131,7 +132,9 @@ wx moments --name <person> | --username <id>
 wx favorites [--type text|image|article|card|video] [--query]
 wx scan --type <type> [--by year|month|day]  |  wx scan --find-tables <word>
 
-wx serve [--port N] [--allow-write] [--token-show] [--install-service] [--no-sandbox]   # Tailscale bridge
+wx serve [--host 127.0.0.1] [--port N] [--require-e2ee] [--tunnel quick]
+         [--keygen <device>] [--list-keys] [--revoke-key <kid>]
+         [--allow-write] [--install-service] [--no-sandbox]
 ```
 
 ## Output contract
@@ -165,34 +168,33 @@ Failure (stderr, still JSON):
 
 `--format text` renders for humans; `--compact` prints single-line JSON.
 
-## Remote access (Tailscale)
+## Remote access (Cloudflare Tunnel + E2EE, or Tailscale)
 
-Agent on another device, no venv, no clone — just `wxc.py`:
-
-```bash
-# host
-wx serve                    # binds the Tailscale IPv4:8765, read-only
-wx serve --token-show       # prints token + a copy-paste export block
-
-# other device
-scp wx-chat-cli/wxc.py user@<host>:/usr/local/bin/wxc.py && chmod +x /usr/local/bin/wxc.py
-export WX_REMOTE=http://<tailscale-ip>:8765
-export WX_TOKEN=<token>
-wxc doctor && wxc describe
-wxc history <username> --since 2026-01-01
-wxc export <username> --limit 200 --inline
-```
-
-Raw HTTP works too — any language, no client needed:
+Agent on **any** device, server, container, or cloud sandbox — no VPN, no VPS, no venv, no clone,
+just single-file `wxc.py`:
 
 ```bash
-curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"argv":["search","keyword","--since","2026-01-01"]}' \
-  http://<tailscale-ip>:8765/v1/exec
+# host (30-second quick trial via Cloudflare Tunnel + mandatory E2EE)
+brew install cloudflared
+wx serve --tunnel quick                 # binds 127.0.0.1, enforces E2EE, prints HTTPS URL + WX_KEY
+
+# host (production: permanent Named Tunnel + launchd + per-device keys)
+wx serve --keygen laptop                # prints wxk1.laptop.<secret>
+wx serve --install-service --host 127.0.0.1 --require-e2ee
+
+# any other device (only needs python3 + wxc.py)
+export WX_REMOTE=https://wx.example.com
+export WX_KEY=wxk1.laptop.<secret>
+# optional Cloudflare Access edge gate:
+# export WX_CF_CLIENT_ID=... WX_CF_CLIENT_SECRET=...
+wxc doctor && wxc security
+wxc search keyword --since 2026-12-01
 ```
 
-Endpoints: `GET /v1/health`, `GET /v1/describe`, `POST /v1/exec {"argv": [...]}`.
-Details: [docs/REMOTE.md](docs/REMOTE.md).
+Cloudflare Edge terminates TLS but only ever sees opaque `e2ee-v1` (`ChaCha20-Poly1305` +
+`HKDF-SHA256`) ciphertext — never your commands, search keywords, chat names, or messages.
+Full Cloudflare + E2EE setup guide: [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md).
+Legacy Tailscale Bearer mode is still supported: [docs/REMOTE.md](docs/REMOTE.md).
 
 ## Security model
 
